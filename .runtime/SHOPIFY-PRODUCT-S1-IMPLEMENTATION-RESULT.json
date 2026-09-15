@@ -1,0 +1,98 @@
+{
+  "scope": "S1-Shopify-Product-Core",
+  "project": "Opal Line Jewelry ERP",
+  "status": "FULLY_IMPLEMENTED_VERIFIED",
+  "shopifyVerification": "MOCKED",
+  "completedAt": "2026-09-15",
+  "migration": {
+    "number": "022",
+    "file": "infra/postgres/migrations/022_shopify_product_enhancement.sql",
+    "applied": true,
+    "additive": true,
+    "idempotent": true
+  },
+  "backend": {
+    "catalogRoutes": {
+      "file": "apps/admin-api/src/routes/catalog.ts",
+      "schema": ["description", "compare_at_price", "vendor", "product_type", "handle", "tags"],
+      "routes": [
+        "GET /api/products (compare_at_price in response)",
+        "GET /api/collections",
+        "POST /api/collections",
+        "PUT /api/collections/:id",
+        "DELETE /api/collections/:id",
+        "GET /api/products/:id/collections",
+        "PUT /api/products/:id/collections"
+      ],
+      "helpers": ["slugifyHandle", "normalizeTags", "productHandleExists"]
+    },
+    "shopifySync": {
+      "file": "apps/admin-api/src/routes/shopify.ts",
+      "functions": ["buildProductSetInput", "buildJewelleryMetafields", "syncCollections", "setsEqual"],
+      "idempotencyKey": "opalline:${product.id}:${id ?? 'new'}:${price}:${contentFingerprint}"
+    }
+  },
+  "frontend": {
+    "types": "apps/billing-web/src/lib/types.ts",
+    "views": [
+      "apps/billing-web/src/views/Products.tsx (Storefront Panel + ProductDetail)",
+      "apps/billing-web/src/views/ProductForm.tsx (S1 fields + collection picker)"
+    ]
+  },
+  "tests": {
+    "total": 200,
+    "pass": 200,
+    "fail": 0,
+    "newFiles": [
+      "apps/admin-api/src/services/pricing-compare-at-price.test.ts",
+      "apps/admin-api/src/routes/catalog-helpers.test.ts",
+      "apps/admin-api/src/routes/shopify-helpers.test.ts",
+      "apps/admin-api/src/routes/catalog-regression.test.ts"
+    ]
+  },
+  "uat": {
+    "stamp": 1789455033154,
+    "tests": 24,
+    "pass": 24,
+    "fail": 0,
+    "shopifyVerification": "MOCKED",
+    "reason": "Live store 'ragul' is real production — no data pushed",
+    "recordsCreated": {
+      "products": 2,
+      "collections": 2
+    },
+    "ids": {
+      "createdProductId": "27d4ffc2-724b-4cfc-adef-f188d7b6b409",
+      "createdHandleProductId": "7e6ba9de-e784-4498-b72a-3929cd2576d8",
+      "collectionAId": "0ba8bf5a-be3e-49ae-83b2-2a40edc23522",
+      "collectionBId": "be4d4b47-a1bd-4d02-88e2-4276d07cb31a"
+    }
+  },
+  "cleanup": {
+    "uatProductsDeleted": 3,
+    "uatCollectionsDeleted": 4,
+    "auditRowsTouched": 0,
+    "baselineVerification": "ALL 8 TABLES MATCH (count + sha256)"
+  },
+  "regression": {
+    "adminApi": {
+      "tsc": "CLEAN",
+      "tests": "200/200 PASS",
+      "build": "SUCCESS (tsup, 293ms, 382 KB ESM)"
+    },
+    "billingWeb": {
+      "tsc": "CLEAN",
+      "build": "SUCCESS (vite, 1.23s)"
+    }
+  },
+  "compareAtPriceSafety": {
+    "erpPricingUsed": false,
+    "shopifyPushUsed": false,
+    "storefrontOnly": true
+  },
+  "remaining": [
+    "Live Shopify push verification (S2+)",
+    "Media/images (S2+)",
+    "SEO metafield verification (S2+)"
+  ]
+}

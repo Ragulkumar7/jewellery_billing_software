@@ -74,6 +74,12 @@ export type Product = {
   reserved_qty: number;
   sold_qty: number;
   status: string;
+  description: string;
+  compare_at_price: number | null;
+  vendor: string | null;
+  product_type: string | null;
+  handle: string | null;
+  tags: string[];
   shopify_product_id: string | null;
   shopify_variant_id: string | null;
   shopify_inventory_item_id: string | null;
@@ -81,6 +87,15 @@ export type Product = {
   shopify_sync_status: string;
   shopify_last_sync: string | null;
   stock_updated_at: string;
+};
+
+export type ProductCollection = {
+  id: string;
+  name: string;
+  handle: string | null;
+  shopify_collection_id: string | null;
+  product_count?: number;
+  created_at: string;
 };
 
 export type StockHistory = {

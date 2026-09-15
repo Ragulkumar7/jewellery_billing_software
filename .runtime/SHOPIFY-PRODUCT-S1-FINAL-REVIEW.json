@@ -1,0 +1,52 @@
+{
+  "review": "SHOPIFY-PRODUCT-S1",
+  "reviewDate": "2026-09-15",
+  "verdict": "READY_AFTER_FIXES",
+  "verdictRationale": "10 of 11 review areas PASS cleanly. 1 area (Shopify sync integrity) has a HIGH finding: missing identifier parameter in productSet mutation. Currently non-impactful because Shopify verification is MOCKED, but must be fixed before enabling live Shopify push.",
+  "areas": [
+    { "id": 1, "name": "Migration correctness", "status": "PASS", "notes": "Additive-only, idempotent, safe. CHECK constraint on compare_at_price correct. Handle unique+lookup indexes correct." },
+    { "id": 2, "name": "Backend correctness", "status": "PASS", "notes": "All CRUD paths verified, parameterized queries, handle collision handling, tags normalization, collection CRUD + membership." },
+    { "id": 3, "name": "Pricing/accounting safety", "status": "PASS", "notes": "compare_at_price ZERO references in pricing.ts. PriceComponents has 5 fields. Formula unchanged. No 92.8 fallback." },
+    { "id": 4, "name": "Database/migration safety", "status": "PASS", "notes": "All parameterized queries. No data loss. No existing columns dropped." },
+    { "id": 5, "name": "Shopify sync integrity", "status": "WARN", "notes": "Missing identifier in productSet mutation (HIGH). Deprecated bodyHtml in productQuery (LOW). No-op fast path, metafields, collections sync all correct." },
+    { "id": 6, "name": "Frontend correctness", "status": "PASS", "notes": "All S1 fields load/save, collection picker works, storefront panel correct, compare-at callout isolated, pricing safety verified." },
+    { "id": 7, "name": "Security", "status": "PASS", "notes": "No SQL injection, XSS, IDOR, credential leaks, or scope bypass." },
+    { "id": 8, "name": "Tests", "status": "PASS", "notes": "200/200 pass independently. 40 S1-specific tests covering helpers, regression, pricing isolation." },
+    { "id": 9, "name": "Type definitions", "status": "PASS", "notes": "Product + ProductCollection types complete with all S1 fields." },
+    { "id": 10, "name": "Scope control", "status": "PASS", "notes": "pricing.ts unchanged. No S2 features leaked. No new dependencies." },
+    { "id": 11, "name": "Migration cleanup", "status": "PASS", "notes": "UAT data cleaned. 8 baseline tables all MATCH." }
+  ],
+  "findings": [
+    {
+      "id": "S1-F001",
+      "severity": "HIGH",
+      "area": 5,
+      "file": "apps/admin-api/src/routes/shopify.ts",
+      "lines": "62-67, 464-467",
+      "title": "Missing identifier parameter in productSet mutation",
+      "description": "The productSet mutation lacks the identifier: ProductSetIdentifiers parameter for product updates. The id field added to the input object at line 465 is not a valid ProductSetInput field and is silently ignored by Shopify. Without identifier, productSet always creates. Content changes create a duplicate product instead of updating the existing one.",
+      "impact": "When product data changes (price, title, stock, etc.) and the no-op fast path does not apply, a new duplicate product is created on Shopify instead of updating the existing one.",
+      "mitigatingFactor": "Currently all Shopify verification is MOCKED. No-op fast path covers identical data. Would be critical when live Shopify push is enabled.",
+      "fix": "Add identifier: ProductSetIdentifiers parameter to the mutation. Pass { id } via the identifier variable when updating existing products. Remove the id field from the input object."
+    },
+    {
+      "id": "S1-F002",
+      "severity": "LOW",
+      "area": 5,
+      "file": "apps/admin-api/src/routes/shopify.ts",
+      "lines": "20",
+      "title": "Deprecated bodyHtml in productQuery",
+      "description": "The productQuery reads bodyHtml which is deprecated in Shopify 2026-07 API. The write path correctly uses descriptionHtml.",
+      "impact": "Functional now but may break in future Shopify API versions.",
+      "fix": "Change bodyHtml to descriptionHtml in the productQuery string."
+    }
+  ],
+  "verification": {
+    "tests": { "total": 200, "pass": 200, "fail": 0 },
+    "tsc": { "adminApi": "CLEAN", "billingWeb": "CLEAN" },
+    "dbVerification": { "total": 26, "pass": 25, "falsePositive": 1, "notes": "1 false positive: pre-existing NOT NULL constraints on category/purity/gross_weight/net_weight/making_charge/gst_rate/status/stock_qty — NOT caused by S1" },
+    "pricingIsolation": "CONFIRMED — ZERO compare_at_price references in pricing.ts",
+    "baselineHashes": { "invoices": "MATCH", "invoiceItems": "MATCH", "productPriceSnapshots": "MATCH", "salesReturns": "MATCH", "purchaseInvoices": "MATCH", "purchaseReturns": "MATCH", "stockMovements": "MATCH", "ledgerEntries": "MATCH" },
+    "uatCleanup": "VERIFIED — 0 UAT products, 0 collections, 0 memberships remain"
+  }
+}

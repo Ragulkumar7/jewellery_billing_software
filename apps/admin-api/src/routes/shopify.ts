@@ -1,23 +1,31 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { Router, type Request, type Response, type Router as RouterType } from 'express';
 import { createShopifyClient, ShopifyApiError, type ShopifyConfig } from '@repo/shopify';
 import { env } from '@repo/config/env';
 import { pool } from '../db/pool.js';
 import { authenticate, requirePermission, type AuthenticatedRequest } from '../middleware/authorization.js';
 import { calculateFinalPrice, calculateUnitPrice, getCurrentSilverRate, isSilverRateValid, type PriceComponents } from '../services/pricing.js';
+import { normalizeTags, slugifyHandle } from './catalog.js';
 
 const protectedRouter: RouterType = Router();
 const webhookRouter: RouterType = Router();
-const scopeSchema = new Set(['products', 'inventory', 'orders', 'customers', 'everything']);
+const scopeSchema = new Set(['products', 'inventory', 'orders', 'customers', 'collections', 'everything']);
 
 const shopQuery = `query ShopStatus { shop { name myshopifyDomain } }`;
-const productQuery = `query Products($cursor: String) {
+export const productQuery = `query Products($cursor: String) {
   products(first: 250, after: $cursor) {
     pageInfo { hasNextPage endCursor }
     edges { node {
-      id title status
-      variants(first: 10) { edges { node { id sku price inventoryQuantity inventoryItem { id } } } }
+      id title status descriptionHtml vendor productType handle tags
+      collections(first: 50) { edges { node { id } } }
+      variants(first: 10) { edges { node { id sku price barcode compareAtPrice inventoryQuantity inventoryItem { id } metafields(namespace: "jewellery", first: 20) { edges { node { key value } } } } } }
     } }
+  }
+}`;
+const collectionsQuery = `query Collections($cursor: String) {
+  collections(first: 250, after: $cursor) {
+    pageInfo { hasNextPage endCursor }
+    edges { node { id handle title } }
   }
 }`;
 const customerQuery = `query Customers($cursor: String) {
@@ -50,9 +58,20 @@ const orderQueryNoCustomer = `query Orders($cursor: String) {
   }
 }`;
 const locationsQuery = `query Locations { locations(first: 10) { edges { node { id name } } } }`;
-const productSetMutation = `mutation ProductSet($input: ProductSetInput!, $key: String!) {
-  productSet(input: $input) @idempotent(key: $key) {
+export const productSetMutation = `mutation ProductSet($identifier: ProductSetIdentifiers, $input: ProductSetInput!, $key: String!) {
+  productSet(identifier: $identifier, input: $input) @idempotent(key: $key) {
     product { id title status variants(first: 10) { edges { node { id sku price inventoryItem { id } } } } }
+    userErrors { field message }
+  }
+}`;
+const collectionCreateMutation = `mutation CollectionCreate($input: CollectionCreateInput!) {
+  collectionCreate(collection: $input) {
+    collection { id handle title }
+    userErrors { field message }
+  }
+}`;
+const metafieldsSetMutation = `mutation MetafieldsSet($metafields: [MetafieldsSetInput!]!) {
+  metafieldsSet(metafields: $metafields) {
     userErrors { field message }
   }
 }`;
@@ -69,9 +88,11 @@ const inventoryQuantityMutation = `mutation SetInventory($input: InventorySetQua
 type PageInfo = { hasNextPage: boolean; endCursor: string | null };
 type EdgeResult<T> = { pageInfo: PageInfo; edges: { node: T }[] };
 
-type ShopifyVariant = { id: string; sku: string | null; price: string; grams: number | null; inventoryQuantity: number | null; inventoryItem: { id: string } | null };
-type ShopifyProduct = { id: string; title: string; status: string; variants: { edges: { node: ShopifyVariant }[] } };
+type ShopifyVariant = { id: string; sku: string | null; price: string; barcode: string | null; compareAtPrice: string | null; grams: number | null; inventoryQuantity: number | null; inventoryItem: { id: string } | null; metafields: { edges: { node: { key: string; value: string } }[] } };
+type ShopifyProduct = { id: string; title: string; status: string; descriptionHtml: string | null; vendor: string | null; productType: string | null; handle: string | null; tags: string[]; collections: { edges: { node: { id: string } }[] }; variants: { edges: { node: ShopifyVariant }[] } };
 type ShopifyProductResponse = { products: { pageInfo: PageInfo; edges: { node: ShopifyProduct }[] } };
+type ShopifyCollection = { id: string; handle: string; title: string };
+type ShopifyCollectionsResponse = { collections: { pageInfo: PageInfo; edges: { node: ShopifyCollection }[] } };
 type ShopifyCustomer = { id: string; displayName: string; firstName: string | null; lastName: string | null; email: string | null; phone: string | null; numberOfOrders: string; amountSpent: { amount: string } };
 type ShopifyCustomerResponse = { customers: { pageInfo: PageInfo; edges: { node: ShopifyCustomer }[] } };
 type ShopifyOrder = { id: string; name: string; createdAt: string; displayFinancialStatus: string; displayFulfillmentStatus: string | null; totalPriceSet: { shopMoney: { amount: string; currencyCode: string } }; customer: { id: string; displayName: string; email: string | null } | null; lineItems: { edges: { node: { sku: string | null; quantity: number } }[] } };
@@ -79,7 +100,25 @@ type ShopifyOrderNoCustomer = Omit<ShopifyOrder, 'customer'>;
 type ShopifyOrderResponse = { orders: { pageInfo: PageInfo; edges: { node: ShopifyOrder }[] } };
 type ShopifyProductSetResponse = { productSet: { product: { id: string; title: string; status: string; variants: { edges: { node: { id: string; sku: string | null; price: string; inventoryItem: { id: string } | null } }[] } } | null; userErrors: { field: string[] | null; message: string }[] } };
 
-type SkuMatch = { sku: string; productId: string; variantId: string; inventoryItemId: string | null; price: number; inventoryQuantity: number | null; status: string; productTitle: string };
+type SkuMatch = {
+  sku: string;
+  productId: string;
+  variantId: string;
+  inventoryItemId: string | null;
+  price: number;
+  barcode: string | null;
+  compareAtPrice: string | null;
+  inventoryQuantity: number | null;
+  status: string;
+  productTitle: string;
+  descriptionHtml: string | null;
+  vendor: string | null;
+  productType: string | null;
+  handle: string | null;
+  tags: string[];
+  collectionIds: string[];
+  jewelleryMetafields: Map<string, string>;
+};
 
 type LogInput = {
   type: string;
@@ -114,7 +153,7 @@ async function fetchAllShopifyProducts(client: ReturnType<typeof createShopifyCl
   );
 }
 
-function buildSkuMap(products: ShopifyProduct[]): Map<string, SkuMatch> {
+export function buildSkuMap(products: ShopifyProduct[]): Map<string, SkuMatch> {
   const map = new Map<string, SkuMatch>();
   for (const product of products) {
     for (const variantEdge of product.variants.edges) {
@@ -127,9 +166,18 @@ function buildSkuMap(products: ShopifyProduct[]): Map<string, SkuMatch> {
         variantId: variant.id,
         inventoryItemId: variant.inventoryItem?.id ?? null,
         price: Number(variant.price) || 0,
+        barcode: variant.barcode ?? null,
+        compareAtPrice: variant.compareAtPrice ?? null,
         inventoryQuantity: variant.inventoryQuantity,
         status: product.status,
         productTitle: product.title,
+        descriptionHtml: product.descriptionHtml ?? null,
+        vendor: product.vendor ?? null,
+        productType: product.productType ?? null,
+        handle: product.handle ?? null,
+        tags: Array.isArray(product.tags) ? product.tags : [],
+        collectionIds: Array.isArray(product.collections?.edges) ? product.collections.edges.map((edge) => edge.node.id) : [],
+        jewelleryMetafields: new Map((variant.metafields?.edges ?? []).map((edge) => [edge.node.key, edge.node.value])),
       });
     }
   }
@@ -143,7 +191,51 @@ async function getSilverRate(): Promise<number> {
   return rate;
 }
 
-function buildProductSetInput(product: Record<string, any>, price: number, variantId: string | null) {
+export function setsEqual(a: Iterable<string>, b: Iterable<string>): boolean {
+  const setA = new Set(a);
+  const setB = new Set(b);
+  if (setA.size !== setB.size) return false;
+  for (const item of setA) if (!setB.has(item)) return false;
+  return true;
+}
+
+export function escapeHtml(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+export function plainTextToHtml(text: string): string {
+  return text.split(/\r?\n/).map((line) => `<p>${escapeHtml(line)}</p>`).join('');
+}
+
+export function buildDescriptionHtml(product: Record<string, any>): string {
+  const description = String(product.description ?? '').trim();
+  if (description) return plainTextToHtml(description);
+  const grams = Number(product.net_weight || 0);
+  return [
+    product.category ? `Category: ${product.category}` : null,
+    product.purity ? `Purity: ${product.purity}` : null,
+    product.collection ? `Collection: ${product.collection}` : null,
+    grams > 0 ? `Net Weight: ${grams}g` : null,
+  ].filter((line): line is string => Boolean(line)).map((line) => `<p>${escapeHtml(line)}</p>`).join('');
+}
+
+export function buildJewelleryMetafields(product: Record<string, any>, variantId: string): Record<string, unknown>[] {
+  const metafields: Record<string, unknown>[] = [];
+  const push = (key: string, type: string, value: unknown) => {
+    const text = value === null || value === undefined ? '' : String(value).trim();
+    if (!text) return;
+    metafields.push({ ownerId: variantId, namespace: 'jewellery', type, key, value: text });
+  };
+  push('purity', 'single_line_text_field', product.purity);
+  push('gross_weight', 'number_decimal', Number(product.gross_weight) > 0 ? String(Number(product.gross_weight)) : '');
+  push('net_weight', 'number_decimal', Number(product.net_weight) > 0 ? String(Number(product.net_weight)) : '');
+  push('stone_weight', 'number_decimal', Number(product.stone_weight) > 0 ? String(Number(product.stone_weight)) : '');
+  push('making_charge_note', 'single_line_text_field', Number(product.making_charge) > 0 ? 'Making charge included' : 'No making charge');
+  push('hallmark', 'single_line_text_field', product.hallmark);
+  return metafields;
+}
+
+export function buildProductSetInput(product: Record<string, any>, price: number, variantId: string | null, shopifyCollectionIds: string[] = []) {
   const sku = String(product.sku ?? '').trim();
   const variant: Record<string, unknown> = {
     ...(variantId ? { id: variantId } : {}),
@@ -151,24 +243,34 @@ function buildProductSetInput(product: Record<string, any>, price: number, varia
     sku,
     price: price.toFixed(2),
     ...(product.barcode ? { barcode: String(product.barcode) } : {}),
+    ...(Number(product.compare_at_price) > 0 ? { compareAtPrice: Number(product.compare_at_price).toFixed(2) } : {}),
   };
+  const handle = String(product.handle ?? '').trim();
   const input: Record<string, unknown> = {
     title: product.name,
     status: product.status === 'Active' ? 'ACTIVE' : 'DRAFT',
-    productType: product.category || 'Silver',
-    tags: product.collection ? [String(product.collection)] : [],
+    productType: String(product.product_type || product.category || 'Silver'),
+    vendor: String(product.vendor || 'Opal Line'),
+    tags: normalizeTags(product.tags),
     productOptions: [{ name: 'Title', values: [{ name: 'Default Title' }] }],
     variants: [variant],
   };
-  const grams = Number(product.net_weight || 0);
-  const descriptionHtml = [
-    product.category ? `Category: ${product.category}` : null,
-    product.purity ? `Purity: ${product.purity}` : null,
-    product.collection ? `Collection: ${product.collection}` : null,
-    grams > 0 ? `Net Weight: ${grams}g` : null,
-  ].filter(Boolean).join('<br/>');
+  if (handle) input.handle = handle;
+  if (shopifyCollectionIds.length) input.collections = shopifyCollectionIds;
+  const descriptionHtml = buildDescriptionHtml(product);
   if (descriptionHtml) input.descriptionHtml = descriptionHtml;
   return input;
+}
+
+// The Shopify product id must pass via the separate `identifier` parameter — never as a ProductSetInput field.
+export function buildProductSetVariables(
+  input: Record<string, unknown>,
+  key: string,
+  shopifyProductId: string | null,
+): Record<string, unknown> {
+  const variables: Record<string, unknown> = { input, key };
+  if (shopifyProductId) variables.identifier = { id: shopifyProductId };
+  return variables;
 }
 
 async function insertLog(input: LogInput) {
@@ -242,7 +344,7 @@ protectedRouter.post('/api/shopify/sync/:scope', authenticate, requirePermission
   try {
     const client = clientOrThrow();
     const productSkus = Array.isArray(req.body?.productSkus) ? req.body.productSkus.filter((sku: unknown): sku is string => typeof sku === 'string') : undefined;
-    const result = scope === 'products' ? await syncProducts(client, productSkus) : scope === 'inventory' ? await syncInventory(client) : scope === 'orders' ? await syncOrders(client) : scope === 'customers' ? await syncCustomers(client) : await syncEverything(client);
+    const result = scope === 'collections' ? await syncCollections(client) : scope === 'products' ? await syncProducts(client, productSkus) : scope === 'inventory' ? await syncInventory(client) : scope === 'orders' ? await syncOrders(client) : scope === 'customers' ? await syncCustomers(client) : await syncEverything(client);
     return res.json({ success: true, data: result });
   } catch (error) { return next(error); }
 });
@@ -295,6 +397,21 @@ protectedRouter.post('/api/shopify/flags/:id/resolve', authenticate, requirePerm
   } catch (error) { return next(error); }
 });
 
+function contentFingerprint(input: Record<string, unknown>): string {
+  return createHash('sha1').update(JSON.stringify(input)).digest('hex').slice(0, 12);
+}
+
+async function getShopifyCollectionIds(db: { query: (text: string, params?: unknown[]) => Promise<{ rows: { shopify_collection_id: string | null }[] }> }, productId: string): Promise<string[]> {
+  const { rows } = await db.query(
+    `select c.shopify_collection_id
+       from product_collection_items pci
+       join product_collections c on c.id = pci.collection_id
+      where pci.product_id = $1 and c.shopify_collection_id is not null`,
+    [productId],
+  );
+  return rows.map((row) => row.shopify_collection_id as string);
+}
+
 async function pushLocalProduct(client: ReturnType<typeof createShopifyClient>, product: PriceComponents & Record<string, any>, context: { skuMap?: Map<string, SkuMatch>; silverRate?: number } = {}) {
   if (!pool) throw new ShopifyApiError('DATABASE_URL is not configured');
   const sku = String(product.sku ?? '').trim();
@@ -313,6 +430,11 @@ async function pushLocalProduct(client: ReturnType<typeof createShopifyClient>, 
   const locationId = await resolveShopifyLocation(client);
   const targetStatus = product.status === 'Active' ? 'ACTIVE' : 'DRAFT';
   const targetQty = Math.max(Number(product.stock_qty || 0), 0);
+  const shopifyCollectionIds = await getShopifyCollectionIds(pool, String(product.id));
+  const erpHandle = String(product.handle ?? '').trim();
+  const erpTags = normalizeTags(product.tags);
+  const erpDescriptionHtml = buildDescriptionHtml(product);
+  const desiredMetafields = existing ? buildJewelleryMetafields(product, existing.variantId) : [];
 
   // No-op fast path: the Shopify side already matches the ERP state. Persist any
   // missing mapping IDs so persistent sync works, without writing to Shopify.
@@ -322,6 +444,15 @@ async function pushLocalProduct(client: ReturnType<typeof createShopifyClient>, 
     existing.productTitle === String(product.name) &&
     existing.status === targetStatus &&
     (existing.inventoryQuantity ?? null) === targetQty &&
+    existing.vendor === String(product.vendor || 'Opal Line') &&
+    existing.productType === String(product.product_type || product.category || 'Silver') &&
+    (!erpHandle || existing.handle === erpHandle) &&
+    setsEqual(existing.tags, erpTags) &&
+    (erpDescriptionHtml ? existing.descriptionHtml === erpDescriptionHtml : true) &&
+    (product.barcode ? (existing.barcode ?? null) === String(product.barcode) : true) &&
+    (Number(product.compare_at_price) > 0 ? Number(existing.compareAtPrice) === Number(product.compare_at_price) : true) &&
+    (shopifyCollectionIds.length ? setsEqual(existing.collectionIds, shopifyCollectionIds) : true) &&
+    desiredMetafields.every((mf) => existing.jewelleryMetafields.get(String(mf.key)) === String(mf.value)) &&
     productId &&
     variantId
   ) {
@@ -341,8 +472,9 @@ async function pushLocalProduct(client: ReturnType<typeof createShopifyClient>, 
   if (productId && !variantId) throw new ShopifyApiError(`Cannot sync ${product.name}: Shopify product has no variant`);
 
   const applySet = async (id: string | null) => {
-    const input = { ...buildProductSetInput(product, price, id ? variantId : null), ...(id ? { id } : {}) };
-    const result = await client.query<ShopifyProductSetResponse>(productSetMutation, { input, key: `opalline:${product.id}:${id ?? 'new'}:${price.toFixed(2)}` });
+    const input = buildProductSetInput(product, price, id ? variantId : null, shopifyCollectionIds);
+    const key = `opalline:${product.id}:${id ?? 'new'}:${price.toFixed(2)}:${contentFingerprint(input)}`;
+    const result = await client.query<ShopifyProductSetResponse>(productSetMutation, buildProductSetVariables(input, key, id));
     const errors = result.productSet.userErrors;
     if (errors.length) throw new ShopifyApiError(errors.map((error) => error.message).join('; '));
     if (!result.productSet.product) throw new ShopifyApiError('Shopify productSet returned no product');
@@ -378,6 +510,21 @@ async function pushLocalProduct(client: ReturnType<typeof createShopifyClient>, 
      where id = $5`,
     [productId, variantId, inventoryItemId, locationId, product.id],
   );
+
+  if (variantId) {
+    try {
+      const metafields = buildJewelleryMetafields(product, variantId);
+      if (metafields.length) {
+        const mfResult = await client.query<{ metafieldsSet: { userErrors: { field: string[] | null; message: string }[] } }>(metafieldsSetMutation, { metafields });
+        const mfErrors = mfResult.metafieldsSet.userErrors;
+        if (mfErrors.length) {
+          await insertLog({ type: 'Product', name: product.name, status: 'Failed', error: mfErrors.map((error) => error.message).join('; '), direction: 'export', operation: 'metafields_set', entityId: product.id, shopifyVariantId: variantId });
+        }
+      }
+    } catch (error) {
+      await insertLog({ type: 'Product', name: product.name, status: 'Failed', error: error instanceof Error ? error.message : 'Metafields sync failed', direction: 'export', operation: 'metafields_set', entityId: product.id, shopifyVariantId: variantId });
+    }
+  }
 
   // Option A: ERP owns inventory. Only push stock to Shopify when it differs,
   // so our own ledger writes don't churn the store, but external drift is corrected.
@@ -819,8 +966,53 @@ async function reconcileProducts(client: ReturnType<typeof createShopifyClient>)
   };
 }
 
+async function syncCollections(client: ReturnType<typeof createShopifyClient>) {
+  if (!pool) throw new ShopifyApiError('DATABASE_URL is not configured');
+  const shopifyCollections = await fetchAllPages<ShopifyCollection>((cursor) =>
+    client.query<ShopifyCollectionsResponse>(collectionsQuery, cursor ? { cursor } : undefined).then((data) => ({ pageInfo: data.collections.pageInfo, edges: data.collections.edges })),
+  );
+  const remoteByHandle = new Map(shopifyCollections.map((collection) => [collection.handle.toLowerCase(), collection]));
+  const local = await pool.query('select id, name, handle, shopify_collection_id from product_collections order by name');
+  let created = 0;
+  let linked = 0;
+  let skipped = 0;
+  const failures: { name: string; message: string }[] = [];
+
+  for (const row of local.rows) {
+    const name = String(row.name);
+    if (row.shopify_collection_id) {
+      skipped += 1;
+      continue;
+    }
+    const handle = String(row.handle ?? '').trim();
+    const candidateHandle = handle || slugifyHandle(name);
+    const existingRemote = remoteByHandle.get(candidateHandle.toLowerCase());
+    if (existingRemote) {
+      // Create-by-handle idempotency: reuse an existing remote collection with the
+      // same handle instead of duplicating it on the Shopify side.
+      await pool.query('update product_collections set shopify_collection_id = $1 where id = $2', [existingRemote.id, row.id]);
+      linked += 1;
+      continue;
+    }
+    try {
+      const result = await client.query<{ collectionCreate: { collection: { id: string; handle: string; title: string } | null; userErrors: { field: string[] | null; message: string }[] } }>(collectionCreateMutation, { input: { title: name, handle: candidateHandle } });
+      const errors = result.collectionCreate.userErrors;
+      if (errors.length) throw new ShopifyApiError(errors.map((error) => error.message).join('; '));
+      const collection = result.collectionCreate.collection;
+      if (!collection) throw new ShopifyApiError('collectionCreate returned no collection');
+      await pool.query('update product_collections set shopify_collection_id = $1 where id = $2', [collection.id, row.id]);
+      created += 1;
+    } catch (error) {
+      failures.push({ name, message: error instanceof Error ? error.message : 'Collection sync failed' });
+    }
+  }
+
+  await insertLog({ type: 'Collection', name: 'Collection reconciliation', status: failures.length ? 'Flagged' : 'Synced', error: failures.length ? `${failures.length} collection(s) failed` : null, direction: 'export', operation: 'reconcile_collections' });
+  return { source: 'Shopify', shopifyRecords: shopifyCollections.length, localCollections: local.rows.length, created, linked, skipped, failures };
+}
+
 async function syncEverything(client: ReturnType<typeof createShopifyClient>) {
-  return { products: await syncProducts(client), inventory: await syncInventory(client), customers: await syncCustomers(client), orders: await syncOrders(client) };
+  return { collections: await syncCollections(client), products: await syncProducts(client), inventory: await syncInventory(client), customers: await syncCustomers(client), orders: await syncOrders(client) };
 }
 
 function verifyWebhook(req: Request) {

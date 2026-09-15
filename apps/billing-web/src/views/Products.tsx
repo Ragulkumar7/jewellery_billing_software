@@ -5,7 +5,7 @@ import {
 } from 'lucide-react';
 import { inr } from '@/lib/currency';
 import { round2 } from '@/lib/math';
-import { type Product, type StockHistory } from '@/lib/types';
+import { type Product, type ProductCollection, type StockHistory } from '@/lib/types';
 import { api } from '@/lib/api';
 import { useSilverRate } from '@/lib/silver-rate-context';
 import { calculateUnitPrice } from '@/lib/pricing';
@@ -201,12 +201,14 @@ export default function Products() {
 function ProductDetail({ product: initialProduct, onBack, onEdit }: { product: Product; onBack: () => void; onEdit: () => void }) {
   const [product, setProduct] = useState(initialProduct);
   const [history, setHistory] = useState<StockHistory[]>([]);
+  const [collections, setCollections] = useState<ProductCollection[]>([]);
   const { currentRate: rate } = useSilverRate();
   const [syncing, setSyncing] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
 
   useEffect(() => {
     api<StockHistory[]>(`/api/products/${product.id}/movements?limit=50`).then(setHistory).catch(() => setHistory([]));
+    api<ProductCollection[]>(`/api/products/${product.id}/collections`).then(setCollections).catch(() => setCollections([]));
   }, [product.id]);
 
   const metalValue = round2(product.net_weight * rate);
@@ -255,6 +257,13 @@ function ProductDetail({ product: initialProduct, onBack, onEdit }: { product: P
           <div className="space-y-2 text-[11px]">
              {[['Current Silver Rate', `₹${rate.toFixed(2)} / gm`], ['Net Weight', `${product.net_weight.toFixed(3)} gm`], ['Silver / Metal Value', inr(metalValue)], ['Making Charge', inr(makingValue)], ['Stone Charge', inr(stoneValue)], ['Other Charges', inr(otherValue)], ['Unit Price', inr(subtotal)]].map(([k, v]) => <div key={k} className="flex justify-between border-b border-slate-50 pb-1.5"><span className="text-slate-500">{k}</span><b>{v}</b></div>)}
              <div className="flex justify-between pt-2"><span className="font-bold">Selling Price (pre-GST)</span><span className="text-sm font-bold text-[#5419b5]">{inr(subtotal)}</span></div>
+             {Number(product.compare_at_price) > 0 && (
+               <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2">
+                 <p className="text-[10px] font-bold uppercase text-amber-700">Shopify Storefront Compare-at Price</p>
+                 <p className="mt-0.5 text-[11px] font-semibold text-amber-700">{inr(Number(product.compare_at_price))}</p>
+                 <p className="mt-0.5 text-[9px] text-amber-600">Marketing only — does not affect ERP pricing or invoices.</p>
+               </div>
+             )}
           </div>
         </Panel>
 
@@ -276,6 +285,20 @@ function ProductDetail({ product: initialProduct, onBack, onEdit }: { product: P
           </Panel>
         </div>
       </div>
+
+      <Panel title="Storefront (Shopify)" icon={Tag}>
+        {product.description ? <p className="mb-3 text-[11px] text-slate-600">{product.description}</p> : null}
+        <div className="space-y-2 text-[11px]">
+          {[['Vendor', product.vendor || '—'], ['Product Type', product.product_type || '—'], ['Handle', product.handle || '—']].map(([k, v]) => <div key={k} className="flex justify-between border-b border-slate-50 pb-1.5"><span className="text-slate-500">{k}</span><b className="text-right">{v}</b></div>)}
+          <div className="flex flex-wrap gap-1 pt-1">
+            {product.tags?.length ? product.tags.map((t) => <Badge key={t} color="slate">{t}</Badge>) : <span className="text-slate-400">No tags</span>}
+          </div>
+          <div className="flex flex-wrap items-center gap-1 pt-1">
+            <span className="text-slate-500">Collections:</span>
+            {collections.length ? collections.map((c) => <Badge key={c.id} color="violet">{c.name}</Badge>) : <span className="text-slate-400">None</span>}
+          </div>
+        </div>
+      </Panel>
 
       <Panel title="Stock History" icon={TrendingUp}>
         {history.length === 0 ? <EmptyState message="No stock movements recorded" /> : (
@@ -306,20 +329,52 @@ function ProductForm({ product, onClose, onSaved }: { product: Product | null; o
     making_charge: product?.making_charge || 0, stone_charge: product?.stone_charge || 0, other_charge: product?.other_charge || 0,
     gst_rate: product?.gst_rate || 3, stock_qty: product?.stock_qty || 0, min_stock_qty: product?.min_stock_qty || 5,
     status: product?.status || 'Active',
+    description: product?.description || '',
+    compare_at_price: Number(product?.compare_at_price) > 0 ? Number(product?.compare_at_price) : 0,
+    vendor: product?.vendor || '',
+    product_type: product?.product_type || '',
+    handle: product?.handle || '',
+    tags: Array.isArray(product?.tags) ? product.tags.join(', ') : '',
   });
+  const [allCollections, setAllCollections] = useState<ProductCollection[]>([]);
+  const [selectedCollections, setSelectedCollections] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
+  useEffect(() => {
+    api<ProductCollection[]>('/api/collections').then(setAllCollections).catch(() => setAllCollections([]));
+    if (product) {
+      api<ProductCollection[]>(`/api/products/${product.id}/collections`).then((rows) => setSelectedCollections(rows.map((c) => c.id))).catch(() => setSelectedCollections([]));
+    }
+  }, [product]);
+
   async function save() {
     if (!form.name || !form.sku) { setErr('Name and SKU are required'); return; }
+    if (form.handle && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(form.handle)) { setErr('Handle must be URL-safe (lowercase letters, digits and hyphens)'); return; }
     setSaving(true);
-    const payload: any = { ...form };
-    if (product) {
-      try { await api(`/api/products/${product.id}`, { method: 'PUT', body: JSON.stringify(payload) }); }
-      catch (error) { setErr(error instanceof Error ? error.message : 'Unable to update product'); setSaving(false); return; }
-    } else {
-      try { await api('/api/products', { method: 'POST', body: JSON.stringify(payload) }); }
-      catch (error) { setErr(error instanceof Error ? error.message : 'Unable to create product'); setSaving(false); return; }
+    const payload: any = {
+      ...form,
+      vendor: form.vendor || null,
+      product_type: form.product_type || null,
+      handle: form.handle || null,
+      compare_at_price: Number(form.compare_at_price) > 0 ? Number(form.compare_at_price) : null,
+      tags: form.tags.split(',').map((t) => t.trim()).filter(Boolean),
+    };
+    let savedId = product?.id;
+    try {
+      if (product) {
+        await api(`/api/products/${product.id}`, { method: 'PUT', body: JSON.stringify(payload) });
+      } else {
+        const created = await api<Product>('/api/products', { method: 'POST', body: JSON.stringify(payload) });
+        savedId = created.id;
+      }
+      if (savedId) {
+        await api(`/api/products/${savedId}/collections`, { method: 'PUT', body: JSON.stringify({ collectionIds: selectedCollections }) });
+      }
+    } catch (error) {
+      setErr(error instanceof Error ? error.message : 'Unable to save product');
+      setSaving(false);
+      return;
     }
     setSaving(false);
     onSaved();
@@ -347,6 +402,23 @@ function ProductForm({ product, onClose, onSaved }: { product: Product | null; o
               </select>
             </div>
           </div>
+          <div className="grid grid-cols-3 gap-3">{field('vendor', 'Vendor')}{field('product_type', 'Product Type')}{field('handle', 'Handle (URL-safe)')}</div>
+          <div className="grid grid-cols-2 gap-3">{field('tags', 'Tags (comma separated)')}{field('compare_at_price', 'Compare-at Price', 'number')}</div>
+          <div><label className="text-[9px] font-bold uppercase text-slate-400">Description</label>
+            <textarea value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} rows={2} className="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-[11px] outline-none focus:border-[#6f39bd]" /></div>
+          {allCollections.length > 0 && (
+            <div>
+              <label className="text-[9px] font-bold uppercase text-slate-400">Collections</label>
+              <div className="mt-1 grid grid-cols-2 gap-1.5">
+                {allCollections.map((c) => (
+                  <label key={c.id} className="flex cursor-pointer items-center gap-2 rounded-md border border-slate-100 px-2 py-1.5 text-[11px]">
+                    <input type="checkbox" checked={selectedCollections.includes(c.id)} onChange={(e) => setSelectedCollections(e.target.checked ? [...selectedCollections, c.id] : selectedCollections.filter((id) => id !== c.id))} className="accent-[#4714a1]" />
+                    <span className="truncate">{c.name}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
           {err && <p className="text-[10px] font-semibold text-red-500">{err}</p>}
           <button onClick={save} disabled={saving} className="w-full rounded-md bg-[#4714a1] py-2.5 text-[11px] font-bold text-white hover:bg-[#5419b5] disabled:opacity-50">{saving ? 'Saving...' : product ? 'Update Product' : 'Create Product'}</button>
         </div>

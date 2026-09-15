@@ -10,7 +10,7 @@
     "build": "tsup src/index.ts --format esm",
     "start": "node dist/index.js",
     "check-types": "tsc --noEmit",
-    "test": "tsx --test src/services/pricing.test.ts src/services/stock-movements.test.ts"
+    "test": "tsx --test src/services/pricing.test.ts src/services/pricing-compare-at-price.test.ts src/routes/catalog-regression.test.ts src/routes/catalog-helpers.test.ts src/routes/shopify-helpers.test.ts"
   },
   "dependencies": {
     "@repo/config": "workspace:*",

@@ -1,0 +1,67 @@
+{
+  "task": "SHOPIFY-PRODUCT-S1-FIX",
+  "project": "Opal Line Jewelry ERP",
+  "date": "2026-09-15",
+  "verdict": "READY_TO_COMMIT",
+  "verdictRationale": "Both Independent Final Review findings fixed. S1-F001 (HIGH): productSet mutation now declares identifier: ProductSetIdentifiers as a separate GraphQL parameter and applySet passes identifier: { id } on update while never placing id inside ProductSetInput. S1-F002 (LOW): bodyHtml replaced by descriptionHtml in all 5 locations. 7 new regression tests (A-G) added, 207/207 pass, both apps typecheck and build clean. No new HIGH/CRITICAL findings.",
+  "shopifyVerification": "MOCKED",
+  "shopifyVerificationNote": "No live store push. Live-store verification deferred to S2+.",
+  "filesChanged": [
+    "apps/admin-api/src/routes/shopify.ts",
+    "apps/admin-api/src/routes/shopify-helpers.test.ts"
+  ],
+  "findingsFixed": [
+    {
+      "id": "S1-F001",
+      "severity": "HIGH",
+      "title": "Missing identifier parameter in productSet mutation",
+      "fix": "Added $identifier: ProductSetIdentifiers to the mutation. Added buildProductSetVariables(input, key, shopifyProductId) helper that returns { input, key } on create and adds identifier: { id } on update. applySet no longer spreads id into ProductSetInput. Variant-id behavior, idempotency key, stale-reference retry, and no-op fast path preserved."
+    },
+    {
+      "id": "S1-F002",
+      "severity": "LOW",
+      "title": "Deprecated bodyHtml in productQuery",
+      "fix": "Replaced bodyHtml with descriptionHtml in all 5 locations: productQuery field list, ShopifyProduct type, SkuMatch type, buildSkuMap mapping, and no-op fast path comparison. Zero bodyHtml occurrences remain in either app."
+    }
+  ],
+  "tests": {
+    "total": 207,
+    "pass": 207,
+    "fail": 0,
+    "previous": { "total": 200, "pass": 200, "fail": 0 },
+    "newTests": [
+      "S1-F001: create path variables omit identifier and input omits id",
+      "S1-F001: update path passes identifier as a separate variable with id",
+      "S1-F001: mutation declares identifier as its own GraphQL parameter",
+      "S1-F001: idempotency key is preserved in the mutation and variables",
+      "S1-F002: product query fetches descriptionHtml",
+      "S1-F002: product query no longer references bodyHtml",
+      "S1-F002: buildSkuMap carries descriptionHtml so the no-op fast path can compare"
+    ],
+    "requirementsCovered": {
+      "A": "CREATE PATH - no identifier in variables, no id in ProductSetInput",
+      "B": "UPDATE PATH - identifier: { id }, no id in ProductSetInput",
+      "C": "mutation contains separate identifier parameter",
+      "D": "descriptionHtml used by product query",
+      "E": "bodyHtml no longer used by product query",
+      "F": "no-op fast path comparison data flows via descriptionHtml",
+      "G": "idempotency key preserved in mutation and variables"
+    }
+  },
+  "regression": {
+    "adminApi": { "tsc": "CLEAN", "tests": "207/207 PASS", "build": "SUCCESS (tsup, 297ms, 382.70 KB ESM)" },
+    "billingWeb": { "tsc": "CLEAN", "build": "SUCCESS (vite, 525ms)" },
+    "s1Tests": "PASS (included in 207)",
+    "pricing92Dot8": "ZERO in production code (regression-test assertions only)",
+    "pricingTs": "UNCHANGED by this fix",
+    "compareAtPriceIsolation": "PRESERVED - zero references in pricing.ts; pricing-compare-at-price tests pass",
+    "s2Features": "NONE introduced (no media/images/SEO/CDN)",
+    "liveShopifyCall": "NONE",
+    "secrets": "None committed"
+  },
+  "remaining": [
+    "Live Shopify push verification (S2+)",
+    "Media/images (S2+)",
+    "SEO metafield verification (S2+)"
+  ]
+}
