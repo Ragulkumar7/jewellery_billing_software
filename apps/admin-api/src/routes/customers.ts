@@ -3,7 +3,8 @@ import { z } from "zod";
 import { createShopifyClient, ShopifyApiError } from "@repo/shopify";
 import { env } from "@repo/config/env";
 import { pool } from "../db/pool.js";
-import { authenticate, requirePermission, type AuthenticatedRequest } from "../middleware/authorization.js";
+import { authenticate, requireScope, type AuthenticatedRequest } from "../middleware/authorization.js";
+import { patchEntries } from "../utils/patch-entries.js";
 
 export const customersRouter: RouterType = Router();
 
@@ -45,7 +46,7 @@ function shopifyClientOrThrow() {
   return createShopifyClient(config);
 }
 
-customersRouter.get("/api/customers", authenticate, requirePermission("sales.customer.view"), async (req, res, next) => {
+customersRouter.get("/api/customers", authenticate, requireScope("sales.customer.view"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const source = String(req.query.source || "all");
@@ -103,7 +104,7 @@ customersRouter.get("/api/customers", authenticate, requirePermission("sales.cus
   }
 });
 
-customersRouter.post("/api/customers", authenticate, requirePermission("sales.customer.create"), async (req: AuthenticatedRequest, res, next) => {
+customersRouter.post("/api/customers", authenticate, requireScope("sales.customer.create"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = customerSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid customer payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -137,7 +138,7 @@ customersRouter.post("/api/customers", authenticate, requirePermission("sales.cu
   }
 });
 
-customersRouter.get("/api/customers/export", authenticate, requirePermission("sales.customer.export"), async (req, res, next) => {
+customersRouter.get("/api/customers/export", authenticate, requireScope("sales.customer.export"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const { rows } = await pool.query(
@@ -164,7 +165,7 @@ customersRouter.get("/api/customers/export", authenticate, requirePermission("sa
   }
 });
 
-customersRouter.get("/api/customers/shopify-list", authenticate, requirePermission("sales.customer.link_shopify"), async (_req, res, next) => {
+customersRouter.get("/api/customers/shopify-list", authenticate, requireScope("sales.customer.link_shopify"), async (_req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const { rows } = await pool.query(
@@ -179,7 +180,7 @@ customersRouter.get("/api/customers/shopify-list", authenticate, requirePermissi
   }
 });
 
-customersRouter.get("/api/customers/shopify-search", authenticate, requirePermission("sales.customer.view"), async (req, res, next) => {
+customersRouter.get("/api/customers/shopify-search", authenticate, requireScope("sales.customer.view"), async (req, res, next) => {
   const q = String(req.query.q || "").trim();
   if (!q) return res.status(400).json({ success: false, message: "Search query is required" });
   try {
@@ -201,7 +202,7 @@ customersRouter.get("/api/customers/shopify-search", authenticate, requirePermis
   }
 });
 
-customersRouter.post("/api/customers/import-shopify", authenticate, requirePermission("sales.customer.create"), async (req: AuthenticatedRequest, res, next) => {
+customersRouter.post("/api/customers/import-shopify", authenticate, requireScope("sales.customer.create"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = z.object({
     shopifyCustomerId: z.string().min(1),
     name: z.string().trim().min(1),
@@ -242,7 +243,7 @@ customersRouter.post("/api/customers/import-shopify", authenticate, requirePermi
   }
 });
 
-customersRouter.get("/api/customers/:id", authenticate, requirePermission("sales.customer.view"), async (req, res, next) => {
+customersRouter.get("/api/customers/:id", authenticate, requireScope("sales.customer.view"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const customerResult = await pool.query(
@@ -294,11 +295,11 @@ customersRouter.get("/api/customers/:id", authenticate, requirePermission("sales
   }
 });
 
-customersRouter.put("/api/customers/:id", authenticate, requirePermission("sales.customer.edit"), async (req: AuthenticatedRequest, res, next) => {
+customersRouter.put("/api/customers/:id", authenticate, requireScope("sales.customer.edit"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = customerSchema.partial().safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid customer payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
-  const entries = Object.entries(parsed.data);
+  const entries = patchEntries(req.body, parsed.data);
   if (!entries.length) return res.status(400).json({ success: false, message: "No customer fields supplied" });
   const client = await pool.connect();
   try {
@@ -323,7 +324,7 @@ customersRouter.put("/api/customers/:id", authenticate, requirePermission("sales
   }
 });
 
-customersRouter.post("/api/customers/:id/status", authenticate, requirePermission("sales.customer.deactivate"), async (req: AuthenticatedRequest, res, next) => {
+customersRouter.post("/api/customers/:id/status", authenticate, requireScope("sales.customer.deactivate"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = z.object({ status: z.enum(["Active", "Inactive"]) }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Status must be Active or Inactive", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -337,7 +338,7 @@ customersRouter.post("/api/customers/:id/status", authenticate, requirePermissio
   }
 });
 
-customersRouter.post("/api/customers/:id/shopify-link", authenticate, requirePermission("sales.customer.link_shopify"), async (req: AuthenticatedRequest, res, next) => {
+customersRouter.post("/api/customers/:id/shopify-link", authenticate, requireScope("sales.customer.link_shopify"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = z.object({
     shopifyCustomerId: z.string().min(1).nullable().optional(),
     unlink: z.boolean().optional(),

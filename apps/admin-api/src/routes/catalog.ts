@@ -1,9 +1,26 @@
-import { Router, type Router as RouterType } from "express";
+import { Router, type Request, type Router as RouterType } from "express";
 import { z } from "zod";
+import Busboy from "busboy";
+import type { PoolClient } from "pg";
 import { pool } from "../db/pool.js";
-import { authenticate, requirePermission, type AuthenticatedRequest } from "../middleware/authorization.js";
+import { authenticate, requireScope, scopeFilter, type AuthenticatedRequest } from "../middleware/authorization.js";
+import { HttpError } from "../middleware/http-error.js";
+import { mediaUploadLimiter } from "../middleware/rate-limit.js";
 import { listStockMovements } from "../services/stock-movements.js";
 import { patchEntries } from "../utils/patch-entries.js";
+import { createShopifyClient, uploadProductImage } from "@repo/shopify";
+import { env } from "@repo/config/env";
+import { MAX_MEDIA_BYTES, normalizeImage, sanitizeAlt, sanitizeFilename, validateUpload } from "../services/media.js";
+import {
+  MAX_PRODUCT_IMAGES,
+  deleteProductMedia,
+  listProductMedia,
+  reorderProductMedia,
+  updateProductMediaAlt,
+  uploadProductMedia,
+  type ShopifyMediaPort,
+  type MediaTxn,
+} from "../services/product-media.js";
 
 export const catalogRouter: RouterType = Router();
 
@@ -43,7 +60,7 @@ export async function productHandleExists(
   return rows.length > 0;
 }
 
-const productSchema = z.object({
+export const productSchema = z.object({
   name: z.string().trim().min(1), sku: z.string().trim().min(1), barcode: z.string().trim().nullable().optional(),
   category: z.string().trim().min(1).default("Silver"), collection: z.string().trim().nullable().optional(),
   purity: z.string().trim().min(1).default("92.5"), gross_weight: z.number().nonnegative().default(0),
@@ -58,6 +75,9 @@ const productSchema = z.object({
   product_type: z.string().trim().max(200).nullable().optional(),
   handle: z.string().trim().regex(HANDLE_REGEX, "Handle must be URL-safe (lowercase letters, digits and hyphens)").max(200).nullable().optional(),
   tags: z.array(z.string().trim().max(100)).max(100).optional(),
+  // S2.6: derived into Shopify seo at sync time by shopify.ts buildSeoInput (fallback: name / first-160 chars).
+  seo_title: z.string().trim().max(70, "SEO title must be at most 70 characters").nullable().optional(),
+  seo_description: z.string().trim().max(320, "SEO description must be at most 320 characters").nullable().optional(),
 });
 
 const collectionSchema = z.object({
@@ -68,7 +88,7 @@ const collectionSchema = z.object({
 const productCollectionsSchema = z.object({
   collectionIds: z.array(z.string().uuid()).optional(),
 });
-catalogRouter.get("/api/products", authenticate, requirePermission("inventory.product.view"), async (_req, res, next) => {
+catalogRouter.get("/api/products", authenticate, requireScope("inventory.product.view"), async (_req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const { rows } = await pool.query(`
@@ -80,8 +100,10 @@ catalogRouter.get("/api/products", authenticate, requirePermission("inventory.pr
         p.stone_charge::float8 as stone_charge,
         p.other_charge::float8 as other_charge,
         p.gst_rate::float8 as gst_rate,
-        p.compare_at_price::float8 as compare_at_price
+        p.compare_at_price::float8 as compare_at_price,
+        pm.thumb_url as thumb_url
       from products p
+      left join product_media pm on pm.product_id = p.id and pm.position = 0
       where p.status = 'Active'
       order by p.name
     `);
@@ -91,7 +113,7 @@ catalogRouter.get("/api/products", authenticate, requirePermission("inventory.pr
   }
 });
 
-catalogRouter.post("/api/products", authenticate, requirePermission("inventory.product.create"), async (req, res, next) => {
+catalogRouter.post("/api/products", authenticate, requireScope("inventory.product.create"), async (req, res, next) => {
   const parsed = productSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid product payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -112,9 +134,9 @@ catalogRouter.post("/api/products", authenticate, requirePermission("inventory.p
       handle = candidate;
     }
     const { rows } = await pool.query(
-      `insert into products (name, sku, barcode, category, collection, purity, gross_weight, net_weight, stone_weight, making_charge, stone_charge, other_charge, hallmark, gst_rate, stock_qty, min_stock_qty, status, description, compare_at_price, vendor, product_type, handle, tags, stock_updated_at)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,now()) returning *`,
-      [p.name, p.sku, p.barcode || null, p.category, p.collection || null, p.purity, p.gross_weight, p.net_weight, p.stone_weight, p.making_charge, p.stone_charge, p.other_charge, p.hallmark || null, p.gst_rate, p.stock_qty, p.min_stock_qty, p.status, p.description, p.compare_at_price ?? null, p.vendor ?? null, p.product_type ?? null, handle, tags],
+      `insert into products (name, sku, barcode, category, collection, purity, gross_weight, net_weight, stone_weight, making_charge, stone_charge, other_charge, hallmark, gst_rate, stock_qty, min_stock_qty, status, description, compare_at_price, vendor, product_type, handle, tags, seo_title, seo_description, stock_updated_at)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,now()) returning *`,
+      [p.name, p.sku, p.barcode || null, p.category, p.collection || null, p.purity, p.gross_weight, p.net_weight, p.stone_weight, p.making_charge, p.stone_charge, p.other_charge, p.hallmark || null, p.gst_rate, p.stock_qty, p.min_stock_qty, p.status, p.description, p.compare_at_price ?? null, p.vendor ?? null, p.product_type ?? null, handle, tags, p.seo_title ?? null, p.seo_description ?? null],
     );
     res.status(201).json({ success: true, data: rows[0] });
   } catch (error) {
@@ -125,7 +147,7 @@ catalogRouter.post("/api/products", authenticate, requirePermission("inventory.p
   }
 });
 
-catalogRouter.put("/api/products/:id", authenticate, requirePermission("inventory.product.edit"), async (req, res, next) => {
+catalogRouter.put("/api/products/:id", authenticate, requireScope("inventory.product.edit"), async (req, res, next) => {
   const parsed = productSchema.partial().safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid product payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -146,14 +168,11 @@ catalogRouter.put("/api/products/:id", authenticate, requirePermission("inventor
 
 const bulkDeleteSchema = z.object({ ids: z.array(z.string().uuid()).optional() });
 
-async function deleteProductRows(client: { query: (text: string, params?: unknown[]) => Promise<{ rows: unknown[] }> }, id: string) {
-  await client.query("update invoice_items set product_id = null where product_id = $1", [id]);
-  await client.query("delete from stock_movements where product_id = $1", [id]);
-  await client.query("delete from product_price_snapshots where product_id = $1", [id]);
-  await client.query("delete from products where id = $1", [id]);
+async function archiveProductRows(client: { query: (text: string, params?: unknown[]) => Promise<{ rows: unknown[] }> }, id: string) {
+  await client.query("update products set status = 'Inactive', stock_updated_at = now() where id = $1", [id]);
 }
 
-catalogRouter.delete("/api/products/:id", authenticate, requirePermission("inventory.product.archive"), async (req: AuthenticatedRequest, res, next) => {
+catalogRouter.delete("/api/products/:id", authenticate, requireScope("inventory.product.archive"), async (req: AuthenticatedRequest, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   const client = await pool.connect();
   try {
@@ -165,8 +184,8 @@ catalogRouter.delete("/api/products/:id", authenticate, requirePermission("inven
       client.release();
       return res.status(404).json({ success: false, message: "Product not found" });
     }
-    await deleteProductRows(client, id);
-    await client.query("insert into activity_logs (user_id, module, action, record_type, record_id, new_value, remarks) values ($1, 'Inventory', 'Deleted product', 'Products', $2, $3, $4)", [req.auth?.userId ?? null, id, JSON.stringify({ id }), `Deleted product ${id}`]);
+    await archiveProductRows(client, id);
+    await client.query("insert into activity_logs (user_id, module, action, record_type, record_id, new_value, remarks) values ($1, 'Inventory', 'Archived product', 'Products', $2, $3, $4)", [req.auth?.userId ?? null, id, JSON.stringify({ id, status: 'Inactive' }), `Archived product ${id} (historical records preserved)`]);
     await client.query("commit");
     client.release();
     res.json({ success: true, data: { id } });
@@ -177,7 +196,7 @@ catalogRouter.delete("/api/products/:id", authenticate, requirePermission("inven
   }
 });
 
-catalogRouter.post("/api/products/bulk-delete", authenticate, requirePermission("inventory.product.archive"), async (req: AuthenticatedRequest, res, next) => {
+catalogRouter.post("/api/products/bulk-delete", authenticate, requireScope("inventory.product.archive"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = bulkDeleteSchema.safeParse(req.body ?? {});
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid bulk delete payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -188,9 +207,9 @@ catalogRouter.post("/api/products/bulk-delete", authenticate, requirePermission(
       ? (await client.query("select id from products where id = any($1::uuid[])", [parsed.data.ids])).rows.map((row) => (row as { id: string }).id)
       : (await client.query("select id from products")).rows.map((row) => (row as { id: string }).id);
     for (const id of targetIds) {
-      await deleteProductRows(client, id);
+      await archiveProductRows(client, id);
     }
-    await client.query("insert into activity_logs (user_id, module, action, record_type, new_value, remarks) values ($1, 'Inventory', 'Deleted products', 'Products', $2, $3)", [req.auth?.userId ?? null, JSON.stringify({ deleted: targetIds.length }), `Deleted ${targetIds.length} product(s)`]);
+    await client.query("insert into activity_logs (user_id, module, action, record_type, new_value, remarks) values ($1, 'Inventory', 'Archived products', 'Products', $2, $3)", [req.auth?.userId ?? null, JSON.stringify({ archived: targetIds.length }), `Archived ${targetIds.length} product(s) (historical records preserved)`]);
     await client.query("commit");
     client.release();
     res.json({ success: true, data: { deleted: targetIds.length } });
@@ -201,7 +220,7 @@ catalogRouter.post("/api/products/bulk-delete", authenticate, requirePermission(
   }
 });
 
-catalogRouter.get("/api/collections", authenticate, requirePermission("inventory.product.view"), async (_req, res, next) => {
+catalogRouter.get("/api/collections", authenticate, requireScope("inventory.product.view"), async (_req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const { rows } = await pool.query(`
@@ -214,7 +233,7 @@ catalogRouter.get("/api/collections", authenticate, requirePermission("inventory
   } catch (error) { next(error); }
 });
 
-catalogRouter.post("/api/collections", authenticate, requirePermission("inventory.product.edit"), async (req, res, next) => {
+catalogRouter.post("/api/collections", authenticate, requireScope("inventory.product.edit"), async (req, res, next) => {
   const parsed = collectionSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid collection payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -232,7 +251,7 @@ catalogRouter.post("/api/collections", authenticate, requirePermission("inventor
   }
 });
 
-catalogRouter.put("/api/collections/:id", authenticate, requirePermission("inventory.product.edit"), async (req, res, next) => {
+catalogRouter.put("/api/collections/:id", authenticate, requireScope("inventory.product.edit"), async (req, res, next) => {
   const parsed = collectionSchema.partial().safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid collection payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -247,7 +266,7 @@ catalogRouter.put("/api/collections/:id", authenticate, requirePermission("inven
   } catch (error) { next(error); }
 });
 
-catalogRouter.delete("/api/collections/:id", authenticate, requirePermission("inventory.product.edit"), async (req: AuthenticatedRequest, res, next) => {
+catalogRouter.delete("/api/collections/:id", authenticate, requireScope("inventory.product.edit"), async (req: AuthenticatedRequest, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   const client = await pool.connect();
   try {
@@ -270,7 +289,7 @@ catalogRouter.delete("/api/collections/:id", authenticate, requirePermission("in
   }
 });
 
-catalogRouter.get("/api/products/:id/collections", authenticate, requirePermission("inventory.product.view"), async (req, res, next) => {
+catalogRouter.get("/api/products/:id/collections", authenticate, requireScope("inventory.product.view"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const { rows } = await pool.query(`
@@ -284,7 +303,7 @@ catalogRouter.get("/api/products/:id/collections", authenticate, requirePermissi
   } catch (error) { next(error); }
 });
 
-catalogRouter.put("/api/products/:id/collections", authenticate, requirePermission("inventory.product.edit"), async (req, res, next) => {
+catalogRouter.put("/api/products/:id/collections", authenticate, requireScope("inventory.product.edit"), async (req, res, next) => {
   const parsed = productCollectionsSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid collection ids payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -330,22 +349,25 @@ catalogRouter.put("/api/products/:id/collections", authenticate, requirePermissi
   }
 });
 
-catalogRouter.get("/api/products/:id/movements", authenticate, requirePermission("inventory.product.view"), async (req, res, next) => {
+catalogRouter.get("/api/products/:id/movements", authenticate, requireScope("inventory.product.view", "sm.created_by"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const limit = Number(req.query.limit);
+    const params: unknown[] = [];
+    const ownerFilter = scopeFilter(req, "inventory.product.view", "sm.created_by", params);
     const data = await listStockMovements(pool, {
-      productId: req.params.id,
+      productId: typeof req.params.id === "string" ? req.params.id : null,
       movementType: req.query.movementType ? String(req.query.movementType) : null,
       startDate: req.query.from ? String(req.query.from) : null,
       endDate: req.query.to ? String(req.query.to) : null,
+      createdBy: ownerFilter ? (params[0] as string) : null,
       limit: Number.isFinite(limit) ? limit : null,
     });
     res.json({ success: true, data });
   } catch (error) { next(error); }
 });
 
-catalogRouter.get("/api/invoices", authenticate, requirePermission("sales.invoice.view"), async (req, res, next) => {
+catalogRouter.get("/api/invoices", authenticate, requireScope("sales.invoice.view", "i.salesperson_id"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const status = req.query.status ? String(req.query.status) : null;
@@ -359,6 +381,8 @@ catalogRouter.get("/api/invoices", authenticate, requirePermission("sales.invoic
     const offset = Math.max(0, Number(req.query.offset || 0));
     const conditions: string[] = [];
     const params: unknown[] = [];
+    const ownerFilter = scopeFilter(req, "sales.invoice.view", "i.salesperson_id", params);
+    if (ownerFilter) conditions.push(ownerFilter);
     if (status) { params.push(status); conditions.push(`i.status = $${params.length}`); }
     if (source) { params.push(source); conditions.push(`i.source = $${params.length}`); }
     if (payment) { params.push(payment); conditions.push(`i.payment_status = $${params.length}`); }
@@ -387,5 +411,160 @@ catalogRouter.get("/api/invoices", authenticate, requirePermission("sales.invoic
     res.json({ success: true, data: rows });
   } catch (error) {
     next(error);
+  }
+});
+
+// ---- Product media (S2.3) ----------------------------------------------------
+
+// pg PoolClient speaks SQL strings, not begin/commit/rollback methods. This
+// adapter presents the transaction-capable MediaTxn interface the product-media
+// orchestrators require, so they stay testable against an in-memory stand-in.
+function mediaTxn(client: PoolClient): MediaTxn {
+  return {
+    query: async (text, params) => ({ rows: (await client.query(text, params)).rows }),
+    begin: async () => void (await client.query("begin")),
+    commit: async () => void (await client.query("commit")),
+    rollback: async () => void (await client.query("rollback")),
+  };
+}
+
+type ParsedMediaUpload = {
+  alt: string;
+  file: { filename: string; buffer: Buffer } | null;
+};
+
+// Busboy multipart parser: at most one image <=\u200b10MB plus an optional alt field.
+// fileSize overshoot fires the stream 'limit' event -> 413; a second file fires
+// filesLimit -> 400. Everything else stays an HttpError for the route handler.
+function parseMediaUpload(req: Request): Promise<ParsedMediaUpload> {
+  return new Promise((resolve, reject) => {
+    const bb = Busboy({ headers: req.headers, limits: { files: 1, fileSize: MAX_MEDIA_BYTES, fields: 20, fieldSize: 4 * 1024, parts: 32 } });
+    let alt = "";
+    let file: { filename: string; buffer: Buffer } | null = null;
+    let fileTooLarge = false;
+    bb.on("field", (name, value) => {
+      if (name === "alt") alt = String(value);
+    });
+    bb.on("file", (_name, stream, info) => {
+      const chunks: Buffer[] = [];
+      stream.on("data", (chunk) => chunks.push(chunk as Buffer));
+      stream.on("limit", () => { fileTooLarge = true; stream.resume(); });
+      stream.on("end", () => {
+        if (!fileTooLarge) file = { filename: info.filename, buffer: Buffer.concat(chunks) };
+      });
+    });
+    bb.on("fieldsLimit", () => reject(new HttpError(400, "Too many form fields")));
+    bb.on("filesLimit", () => reject(new HttpError(400, "Only one image file may be uploaded at a time")));
+    bb.on("error", (err) => reject(err));
+    bb.on("close", () => {
+      if (fileTooLarge) return reject(new HttpError(413, `Image exceeds the ${MAX_MEDIA_BYTES / (1024 * 1024)}MB upload limit`));
+      resolve({ alt, file });
+    });
+    req.pipe(bb);
+  });
+}
+
+const mediaReorderSchema = z.object({ orderedIds: z.array(z.string().uuid()).min(1).max(MAX_PRODUCT_IMAGES) });
+const mediaAltSchema = z.object({ alt: z.string().max(255) });
+
+catalogRouter.post("/api/products/:id/media", authenticate, requireScope("inventory.product.edit"), mediaUploadLimiter, async (req: Request, res, next) => {
+  if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
+  if (!env.SHOPIFY_STORE_DOMAIN || !env.SHOPIFY_ADMIN_ACCESS_TOKEN) {
+    return res.status(503).json({ success: false, message: "Shopify is not configured: set SHOPIFY_STORE_DOMAIN and SHOPIFY_ADMIN_ACCESS_TOKEN" });
+  }
+
+  let parsed: ParsedMediaUpload;
+  try {
+    parsed = await parseMediaUpload(req);
+  } catch (error) {
+    return next(error);
+  }
+  if (!parsed.file) return res.status(400).json({ success: false, message: "No image file was uploaded" });
+
+  const client = await pool.connect();
+  try {
+    const productId = String(req.params.id);
+    const detected = validateUpload(parsed.file.buffer);
+    const image = await normalizeImage({ buffer: parsed.file.buffer, detected });
+    const shopify = createShopifyClient({ storeDomain: env.SHOPIFY_STORE_DOMAIN, accessToken: env.SHOPIFY_ADMIN_ACCESS_TOKEN, apiVersion: env.SHOPIFY_API_VERSION });
+    const port: ShopifyMediaPort = {
+      upload: ({ buffer, filename, contentType: mimeType, alt }) => uploadProductImage(shopify, { buffer, filename, mimeType, alt }),
+    };
+    const row = await uploadProductMedia({
+      db: mediaTxn(client),
+      port,
+      productId,
+      image,
+      alt: sanitizeAlt(parsed.alt),
+      filename: sanitizeFilename(parsed.file.filename),
+    });
+    res.status(201).json({ success: true, data: row });
+  } catch (error) {
+    next(error);
+  } finally {
+    client.release();
+  }
+});
+
+catalogRouter.get("/api/products/:id/media", authenticate, requireScope("inventory.product.view"), async (req, res, next) => {
+  if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
+  try {
+    const productId = String(req.params.id);
+    const { rows } = await pool.query("select id from products where id = $1", [productId]);
+    if (!rows[0]) return res.status(404).json({ success: false, message: "Product not found" });
+    const data = await listProductMedia(pool, productId);
+    res.json({ success: true, data });
+  } catch (error) { next(error); }
+});
+
+catalogRouter.delete("/api/products/:id/media/:mediaId", authenticate, requireScope("inventory.product.edit"), async (req, res, next) => {
+  if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
+  const client = await pool.connect();
+  try {
+    const deleted = await deleteProductMedia({
+      db: mediaTxn(client),
+      productId: String(req.params.id),
+      mediaId: String(req.params.mediaId),
+    });
+    res.json({ success: true, data: deleted });
+  } catch (error) {
+    next(error);
+  } finally {
+    client.release();
+  }
+});
+
+catalogRouter.patch("/api/products/:id/media/reorder", authenticate, requireScope("inventory.product.edit"), async (req, res, next) => {
+  const parsed = mediaReorderSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid orderedIds payload", issues: parsed.error.issues });
+  if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
+  const client = await pool.connect();
+  try {
+    const data = await reorderProductMedia({ db: mediaTxn(client), productId: String(req.params.id), orderedIds: parsed.data.orderedIds });
+    res.json({ success: true, data });
+  } catch (error) {
+    next(error);
+  } finally {
+    client.release();
+  }
+});
+
+catalogRouter.patch("/api/products/:id/media/:mediaId", authenticate, requireScope("inventory.product.edit"), async (req, res, next) => {
+  const parsed = mediaAltSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid alt payload", issues: parsed.error.issues });
+  if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
+  const client = await pool.connect();
+  try {
+    const data = await updateProductMediaAlt({
+      db: mediaTxn(client),
+      productId: String(req.params.id),
+      mediaId: String(req.params.mediaId),
+      alt: sanitizeAlt(parsed.data.alt),
+    });
+    res.json({ success: true, data });
+  } catch (error) {
+    next(error);
+  } finally {
+    client.release();
   }
 });

@@ -72,6 +72,18 @@ DEV_AUTH_BYPASS=true          # dev-only: auto-authenticated API access
 - **If the API crashes on startup**, it's almost always: PostgreSQL not running (start it) or a bad `DATABASE_URL`.
 - **If the frontend shows API errors**, make sure the API terminal is still running — Vite and Express are separate processes.
 
+## Security & configuration notes (Batch 7)
+
+- **CORS:** the API only answers browser requests from allowed origins. In development the Vite origins (`http://localhost:5173`, `http://localhost:4173`) are allowed by default. In production set `CORS_ALLOWED_ORIGINS` to the comma-separated frontend origin(s) — startup fails fast without it.
+- **Login throttling:** `/api/auth/login` is rate limited per IP (10 attempts / 15 minutes; a successful login resets the counter). No account-lockout mechanism exists.
+- **Production config:** with `NODE_ENV=production` the API refuses to start when required config is missing (`DATABASE_URL`, `CORS_ALLOWED_ORIGINS`), when `DEV_AUTH_BYPASS=true`, or when a bootstrap password looks like a placeholder. Error messages name the variable only — never its value.
+- **Bootstrap:** the first-account bootstrap only runs while the `users` table is completely empty, so it cannot mint accounts on a live system.
+- **Errors:** in production, unexpected errors return a generic message plus `requestId`; details are logged server-side. Deliberate business-rule errors keep their readable message.
+- **Security headers (API):** `helmet` is applied globally — the API responds with `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `X-Frame-Options`, and the other standard headers on every response.
+- **CSP decision (frontend):** the Vite SPA is static on Vercel, so `helmet` does not cover it and no `Content-Security-Policy` header is sent today. Deliberate decision for Batch 7: **no CSP is enforced on the SPA**, because (1) the app loads no third-party scripts/fonts and renders no user-provided HTML (React escapes by default), so the realistic exploit surface is minimal; and (2) a strict CSP would break Vite's inline-module dev pipeline and could break the live app for zero current benefit. If third-party scripts are ever added, add a CSP via `vercel.json` `headers` (not a meta tag) and re-test.
+- **Sessions:** login returns a raw token (stored in the browser only); the server stores only its sha-256 hash. Sessions expire **8 hours** after creation and enforcement happens inside the auth query (`expires_at > now()`, `revoked_at is null`, user `status = 'Active'`) on every request — so expiry, logout, user deactivation, and the "revoke sessions" admin action all take effect immediately, with no in-memory state to go stale.
+- **Security test coverage (94 tests, 10 files):** the six `src/security/*.test.ts` files cover the security boundary directly — authorization/permission enforcement and dev-bypass fail-closed (7), production config validation incl. no secrets in error messages (9), CORS allowlist incl. fail-closed empty config (8), error-response hygiene: production hides raw messages, PG errors map by SQLSTATE without leaking query text, no double-respond (9), login rate limiting incl. reset-on-success (2), and Shopify webhook HMAC acceptance/tamper/fail-closed plus route-level rejection (5). The four `src/services/*.test.ts` files lock the business invariants that attackers could otherwise exploit through crafted prices/quantities: canonical pricing formula (16), stock movements (9), sales returns incl. audit-log assertion (23), accounting rules (8). Known boundary: per-permission data *scopes* (own/team/branch/warehouse) are stored but not yet enforced — documented in the Batch 7 report.
+
 ## Stopping
 
 `Ctrl+C` in each terminal. That's all — no cleanup needed.

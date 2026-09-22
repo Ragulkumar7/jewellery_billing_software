@@ -2,8 +2,17 @@ packages:
   - "apps/*"
   - "packages/*"
 
-# pnpm >= 10 refuses to run dependency install scripts unless explicitly
-# allowed here; without esbuild's script a fresh clone cannot run vite/tsup.
+# pnpm 11 ignores onlyBuiltDependencies and reads the allowBuilds boolean map;
+# the legacy list is kept for pnpm 9/10 clients. Without these, a fresh clone
+# cannot run esbuild (vite/tsup) or unrs-resolver install scripts.
+allowBuilds:
+  esbuild: true
+  unrs-resolver: true
 onlyBuiltDependencies:
   - esbuild
   - unrs-resolver
+
+# Security override: qs bundled transitively via express/body-parser below
+# 6.16.0 (GHSA-x5fp-wj9c-mxmx, GHSA-4mjr-xmp4-gh2g). Patched in >=6.16.0.
+overrides:
+  qs: ^6.16.0

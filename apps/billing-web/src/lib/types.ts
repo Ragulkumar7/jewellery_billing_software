@@ -75,6 +75,8 @@ export type Product = {
   sold_qty: number;
   status: string;
   description: string;
+  seo_title: string | null;
+  seo_description: string | null;
   compare_at_price: number | null;
   vendor: string | null;
   product_type: string | null;
@@ -87,6 +89,31 @@ export type Product = {
   shopify_sync_status: string;
   shopify_last_sync: string | null;
   stock_updated_at: string;
+  /** Primary (position-0) thumbnail variant URL, populated by the list endpoint (S2.7). */
+  thumb_url?: string | null;
+};
+
+// Storefront media row (S2.3 API payload; position 0 = primary image).
+export type ProductMedia = {
+  id: string;
+  product_id: string;
+  upload_id: string | null;
+  src: string;
+  alt: string | null;
+  media_content_type: string;
+  position: number;
+  width: number | null;
+  height: number | null;
+  file_size: number | null;
+  filename: string | null;
+  thumb_url: string | null;
+  card_url: string | null;
+  large_url: string | null;
+  shopify_media_id: string | null;
+  sync_status: string;
+  synced_at: string | null;
+  created_at: string;
+  primary?: boolean;
 };
 
 export type ProductCollection = {
@@ -290,6 +317,7 @@ export type InvoiceItem = {
   other_charge: number;
   gst_rate: number;
   quantity: number;
+  already_returned?: number;
   unit_price: number;
   line_total: number;
 };

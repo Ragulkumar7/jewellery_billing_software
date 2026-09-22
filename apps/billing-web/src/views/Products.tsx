@@ -10,6 +10,8 @@ import { api } from '@/lib/api';
 import { useSilverRate } from '@/lib/silver-rate-context';
 import { calculateUnitPrice } from '@/lib/pricing';
 import { Badge, EmptyState, Panel, statusColor } from '@/components/ui';
+import { ProductMediaManager, ProductThumb } from '@/components/product-media';
+import { ProductSeoCard } from '@/components/product-seo';
 
 export default function Products() {
   const { currentRate } = useSilverRate();
@@ -146,7 +148,7 @@ export default function Products() {
             <tbody>
               {filtered.map((p) => (
                 <tr key={p.id} className="border-t border-slate-50 hover:bg-slate-50/50">
-                  <td className="px-3 py-2.5"><div className="grid h-9 w-9 place-items-center rounded-md bg-purple-50 text-[#6f39bd]"><Gem size={15} /></div></td>
+                  <td className="px-3 py-2.5"><ProductThumb src={p.thumb_url ?? p.image_url} alt={p.name} /></td>
                   <td className="px-3 py-2.5"><p className="font-bold">{p.name}</p><p className="text-[9px] text-slate-400">{p.sku}</p></td>
                   <td className="px-3 py-2.5 text-slate-500">{p.category}</td>
                   <td className="px-3 py-2.5"><Badge color="slate">{p.purity}</Badge></td>
@@ -182,8 +184,8 @@ export default function Products() {
               <p className="mt-2 text-sm font-bold text-red-700">Are you sure?</p>
               <p className="mt-1 text-[11px] text-red-600">
                 {deleteTarget.mode === 'all'
-                  ? `This permanently deletes all ${products.length} products. Invoice line items keep their snapshot but lose the product link, and stock history is removed.`
-                  : `This permanently deletes "${deleteTarget.product.name}" (${deleteTarget.product.sku}). Invoice line items keep their snapshot but lose the product link, and stock history is removed.`}
+                  ? `This archives all ${products.length} products. Historical stock movements and transaction records are preserved.`
+                  : `This archives "${deleteTarget.product.name}" (${deleteTarget.product.sku}). Historical stock movements and transaction records are preserved.`}
               </p>
             </div>
             {deleteError && <p className="mt-3 text-[10px] font-semibold text-red-500">{deleteError}</p>}
@@ -330,6 +332,8 @@ function ProductForm({ product, onClose, onSaved }: { product: Product | null; o
     gst_rate: product?.gst_rate || 3, stock_qty: product?.stock_qty || 0, min_stock_qty: product?.min_stock_qty || 5,
     status: product?.status || 'Active',
     description: product?.description || '',
+    seo_title: product?.seo_title || '',
+    seo_description: product?.seo_description || '',
     compare_at_price: Number(product?.compare_at_price) > 0 ? Number(product?.compare_at_price) : 0,
     vendor: product?.vendor || '',
     product_type: product?.product_type || '',
@@ -358,6 +362,8 @@ function ProductForm({ product, onClose, onSaved }: { product: Product | null; o
       product_type: form.product_type || null,
       handle: form.handle || null,
       compare_at_price: Number(form.compare_at_price) > 0 ? Number(form.compare_at_price) : null,
+      seo_title: form.seo_title.trim() || null,
+      seo_description: form.seo_description.trim() || null,
       tags: form.tags.split(',').map((t) => t.trim()).filter(Boolean),
     };
     let savedId = product?.id;
@@ -404,8 +410,19 @@ function ProductForm({ product, onClose, onSaved }: { product: Product | null; o
           </div>
           <div className="grid grid-cols-3 gap-3">{field('vendor', 'Vendor')}{field('product_type', 'Product Type')}{field('handle', 'Handle (URL-safe)')}</div>
           <div className="grid grid-cols-2 gap-3">{field('tags', 'Tags (comma separated)')}{field('compare_at_price', 'Compare-at Price', 'number')}</div>
-          <div><label className="text-[9px] font-bold uppercase text-slate-400">Description</label>
-            <textarea value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} rows={2} className="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-[11px] outline-none focus:border-[#6f39bd]" /></div>
+          <ProductSeoCard
+            description={form.description}
+            seoTitle={form.seo_title}
+            seoDescription={form.seo_description}
+            onDescriptionChange={(description) => setForm({ ...form, description })}
+            onSeoTitleChange={(seo_title) => setForm({ ...form, seo_title })}
+            onSeoDescriptionChange={(seo_description) => setForm({ ...form, seo_description })}
+          />
+          {product?.id && (
+            <div className="rounded-lg border border-slate-100 p-3">
+              <ProductMediaManager productId={product.id} />
+            </div>
+          )}
           {allCollections.length > 0 && (
             <div>
               <label className="text-[9px] font-bold uppercase text-slate-400">Collections</label>

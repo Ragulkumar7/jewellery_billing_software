@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { env } from '@repo/config/env';
 import { createShopifyClient } from '@repo/shopify';
 import { pool } from '../db/pool.js';
-import { authenticate, requirePermission, type AuthenticatedRequest } from '../middleware/authorization.js';
+import { authenticate, requireScope, type AuthenticatedRequest } from '../middleware/authorization.js';
 import { syncProducts } from './shopify.js';
 import { calculateFinalPrice } from '../services/pricing.js';
 
@@ -19,7 +19,7 @@ const publishSchema = z.object({
 });
 
 // GET /api/silver-rate — current rate + previous rate for deltas
-router.get('/api/silver-rate', authenticate, requirePermission('silver_rate.view'), async (_req, res, next) => {
+router.get('/api/silver-rate', authenticate, requireScope('silver_rate.view'), async (_req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: 'DATABASE_URL is not configured' });
   try {
     const { rows } = await pool.query('select rate_per_gram, effective_date, effective_time, created_at from silver_rates order by effective_date desc, effective_time desc, created_at desc limit 2');
@@ -64,7 +64,7 @@ router.get('/api/silver-rate', authenticate, requirePermission('silver_rate.view
 });
 
 // GET /api/silver-rate/history — audit trail of rate changes
-router.get('/api/silver-rate/history', authenticate, requirePermission('silver_rate.view'), async (req, res, next) => {
+router.get('/api/silver-rate/history', authenticate, requireScope('silver_rate.view'), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: 'DATABASE_URL is not configured' });
   try {
     const limit = Math.min(100, Math.max(1, Number(req.query.limit || 20)));
@@ -77,7 +77,7 @@ router.get('/api/silver-rate/history', authenticate, requirePermission('silver_r
 });
 
 // POST /api/silver-rate — transactional rate update + history + audit log
-router.post('/api/silver-rate', authenticate, requirePermission('silver_rate.update'), async (req: AuthenticatedRequest, res, next) => {
+router.post('/api/silver-rate', authenticate, requireScope('silver_rate.update'), async (req: AuthenticatedRequest, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: 'DATABASE_URL is not configured' });
   const parsed = rateSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: 'Invalid silver rate', issues: parsed.error.issues });
@@ -115,7 +115,7 @@ router.post('/api/silver-rate', authenticate, requirePermission('silver_rate.upd
 // POST /api/silver-rate/publish — bulk-recalculate and persist derived product
 // prices for all affected products in a single transaction, audit-log the change,
 // then optionally push the new prices to Shopify.
-router.post('/api/silver-rate/publish', authenticate, requirePermission('silver_rate.publish'), async (req: AuthenticatedRequest, res, next) => {
+router.post('/api/silver-rate/publish', authenticate, requireScope('silver_rate.publish'), async (req: AuthenticatedRequest, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: 'DATABASE_URL is not configured' });
   const parsed = publishSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: 'Invalid publish payload', issues: parsed.error.issues });

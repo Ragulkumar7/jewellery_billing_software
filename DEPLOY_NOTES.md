@@ -2,6 +2,8 @@
 
 **Architecture:** Frontend (billing-web) on **Vercel** · Backend (admin-api) + PostgreSQL on **Railway**
 
+**Runtime requirements:** Node.js ≥ 22 · pnpm 11.20.0 · PostgreSQL 14+
+
 ```
 Browser → Vercel (React static site) ──HTTP──> Railway (Express API) ──> Railway Postgres
                                                           │
@@ -30,15 +32,16 @@ Shopify webhooks/sync ───────────────────�
 | Variable | Value | Where to get it |
 |---|---|---|
 | `DATABASE_URL` | `${{Postgres.DATABASE_URL}}` | Type exactly this — Railway auto-links to your Postgres card |
-| `NODE_ENV` | `production` | — |
+| `NODE_ENV` | `production` | **Required.** Startup fails fast without it |
+| `CORS_ALLOWED_ORIGINS` | your Vercel frontend URL, e.g. `https://opal-line.vercel.app` | **Required in production.** Comma-separated list of exact browser origins that may call the API. Without it the API refuses every cross-origin browser request and startup fails fast |
 | `SHOPIFY_STORE_DOMAIN` | e.g. `opalline.myshopify.com` | Same as local `.env` |
 | `SHOPIFY_ADMIN_ACCESS_TOKEN` | `shpat_...` | Same as local `.env` |
 | `SHOPIFY_API_VERSION` | `2026-07` | Same as local `.env` |
-| `SHOPIFY_WEBHOOK_SECRET` | `shpss_...` | Same as local `.env` |
+| `SHOPIFY_WEBHOOK_SECRET` | `shpss_...` | Same as local `.env`. Required if webhooks are registered (otherwise every webhook is rejected) |
 | `SHOPIFY_LOCATION_ID` | `gid://shopify/Location/...` | Same as local `.env` |
 
-5. ⚠️ **Do NOT set `DEV_AUTH_BYPASS` in production.** It would let anyone call the API without logging in.
-6. If starting with an empty database and you need the first login, temporarily add `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD`, log in once, then delete both variables.
+5. ⚠️ **Do NOT set `DEV_AUTH_BYPASS` in production.** Startup fails fast if it is `true`.
+6. If starting with an empty database and you need the first login, temporarily add `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` (a long random password — placeholders/short values abort startup), log in once, then delete both variables. The bootstrap path only runs while the `users` table is completely empty.
 7. Wait for deploy to go green, then service → **Settings** → **Networking** → **Generate Domain** → save the public URL (looks like `https://jewellery-billing-software-api.up.railway.app`). This is your **API URL**.
 8. Test it: open `<api-url>/api/auth/me` in a browser. Expect JSON (401 without token is fine — it proves the server is alive).
 
@@ -52,6 +55,12 @@ pnpm --filter admin-api db:migrate
 ```
 
 Expect one `Applied ...sql` line per pending migration (or silence if all applied).
+
+**How the runner behaves** (`apps/admin-api/src/db/migrate.ts`):
+- Reads `.sql` files from `infra/postgres/migrations` (override with `MIGRATIONS_DIR`), applied in **filename-sorted** order — the `001_`…`019_` prefixes are the ordering contract, so never renumber or rename an applied migration.
+- Tracks applied files in the `schema_migrations` table; already-applied files are skipped.
+- Each migration runs inside its **own transaction** (BEGIN/COMMIT), so a failed file rolls back atomically and the runner stops. A partially-applied file is never recorded.
+- Rerunning is idempotent: safe to re-run after a failed deploy; only pending files execute.
 
 ### Optional: bring your local data along
 
@@ -108,4 +117,4 @@ This registers products/inventory topics against the Railway URL. See `docs/shop
 | Vercel deploys blank page / 404 on assets | Wrong Root Directory or missing `vercel.json` | Root Directory must be empty; `vercel.json` must be at repo root |
 | Frontend loads but no data / network errors | `VITE_API_URL` unset or wrong | Set it to the exact Railway domain (https, no trailing slash), redeploy |
 | Login says invalid credentials | Cloud DB is empty | Add `BOOTSTRAP_ADMIN_EMAIL`/`PASSWORD` vars, redeploy, log in, remove vars |
-| CORS errors in browser console | API reachable but rejects origin | `cors()` is wide-open by default; if you see this, check the API actually deployed |
+| CORS errors in browser console | API reachable but rejects origin | Set `CORS_ALLOWED_ORIGINS` on the API to the exact frontend origin(s) and redeploy |

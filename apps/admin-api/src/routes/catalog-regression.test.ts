@@ -5,27 +5,29 @@ import { join } from 'node:path';
 
 const catalogSource = readFileSync(join(import.meta.dirname, 'catalog.ts'), 'utf-8');
 const shopifySource = readFileSync(join(import.meta.dirname, 'shopify.ts'), 'utf-8');
+const migration023 = readFileSync(join(import.meta.dirname, '../../../../infra/postgres/migrations/023_shopify_product_media.sql'), 'utf-8');
+const migration024 = readFileSync(join(import.meta.dirname, '../../../../infra/postgres/migrations/024_make_product_media_position_deferrable.sql'), 'utf-8');
 
 // ---------------------------------------------------------------------------
 // S1 RBAC scope guards — each product/collection route carries a scope
 // ---------------------------------------------------------------------------
 test('S1 guard: products routes require inventory.product scopes', () => {
-  assert.match(catalogSource, /catalogRouter\.get\("\/api\/products", authenticate, requirePermission\("inventory\.product\.view"\)/);
-  assert.match(catalogSource, /catalogRouter\.post\("\/api\/products", authenticate, requirePermission\("inventory\.product\.create"\)/);
-  assert.match(catalogSource, /catalogRouter\.put\("\/api\/products\/:id", authenticate, requirePermission\("inventory\.product\.edit"\)/);
-  assert.match(catalogSource, /catalogRouter\.delete\("\/api\/products\/:id", authenticate, requirePermission\("inventory\.product\.archive"\)/);
+  assert.match(catalogSource, /catalogRouter\.get\("\/api\/products", authenticate, requireScope\("inventory\.product\.view"\)/);
+  assert.match(catalogSource, /catalogRouter\.post\("\/api\/products", authenticate, requireScope\("inventory\.product\.create"\)/);
+  assert.match(catalogSource, /catalogRouter\.put\("\/api\/products\/:id", authenticate, requireScope\("inventory\.product\.edit"\)/);
+  assert.match(catalogSource, /catalogRouter\.delete\("\/api\/products\/:id", authenticate, requireScope\("inventory\.product\.archive"\)/);
 });
 
 test('S1 guard: collection routes require view/edit scopes', () => {
-  assert.match(catalogSource, /catalogRouter\.get\("\/api\/collections", authenticate, requirePermission\("inventory\.product\.view"\)/);
-  assert.match(catalogSource, /catalogRouter\.post\("\/api\/collections", authenticate, requirePermission\("inventory\.product\.edit"\)/);
-  assert.match(catalogSource, /catalogRouter\.put\("\/api\/collections\/:id", authenticate, requirePermission\("inventory\.product\.edit"\)/);
-  assert.match(catalogSource, /catalogRouter\.delete\("\/api\/collections\/:id", authenticate, requirePermission\("inventory\.product\.edit"\)/);
+  assert.match(catalogSource, /catalogRouter\.get\("\/api\/collections", authenticate, requireScope\("inventory\.product\.view"\)/);
+  assert.match(catalogSource, /catalogRouter\.post\("\/api\/collections", authenticate, requireScope\("inventory\.product\.edit"\)/);
+  assert.match(catalogSource, /catalogRouter\.put\("\/api\/collections\/:id", authenticate, requireScope\("inventory\.product\.edit"\)/);
+  assert.match(catalogSource, /catalogRouter\.delete\("\/api\/collections\/:id", authenticate, requireScope\("inventory\.product\.edit"\)/);
 });
 
 test('S1 guard: product-collection membership routes are protected', () => {
-  assert.match(catalogSource, /catalogRouter\.get\("\/api\/products\/:id\/collections", authenticate, requirePermission\("inventory\.product\.view"\)/);
-  assert.match(catalogSource, /catalogRouter\.put\("\/api\/products\/:id\/collections", authenticate, requirePermission\("inventory\.product\.edit"\)/);
+  assert.match(catalogSource, /catalogRouter\.get\("\/api\/products\/:id\/collections", authenticate, requireScope\("inventory\.product\.view"\)/);
+  assert.match(catalogSource, /catalogRouter\.put\("\/api\/products\/:id\/collections", authenticate, requireScope\("inventory\.product\.edit"\)/);
 });
 
 // ---------------------------------------------------------------------------
@@ -78,6 +80,43 @@ test('S1 guard: PUT normalizes tags via normalizeTags before persisting', () => 
 
 test('S1 guard: GET /api/products exposes compare_at_price as float', () => {
   assert.match(catalogSource, /p\.compare_at_price::float8 as compare_at_price/);
+});
+
+// ---------------------------------------------------------------------------
+// S2.3 guard: position uniqueness must be DEFERRABLE so the single-statement
+// reorder swap cannot 23505 on a real PostgreSQL server. The in-memory mocks
+// enforce no constraints, so this invariant is guarded at the migration source.
+// ---------------------------------------------------------------------------
+test('S2.3 guard: UNIQUE(product_id, position) is deferrable via migration 024', () => {
+  assert.match(migration023, /CONSTRAINT uq_product_media_position UNIQUE \(product_id, position\)/);
+  assert.match(migration024, /ALTER TABLE product_media DROP CONSTRAINT uq_product_media_position/);
+  assert.match(migration024, /ADD CONSTRAINT uq_product_media_position/);
+  assert.match(migration024, /DEFERRABLE INITIALLY DEFERRED/);
+});
+
+test('S2.7 guard: list joins position-0 thumb_url in a single pass (no N+1 per row)', () => {
+  assert.match(catalogSource, /left join product_media pm on pm\.product_id = p\.id and pm\.position = 0/);
+  assert.match(catalogSource, /pm\.thumb_url as thumb_url/);
+});
+
+test('S2.8 guard: reconciliation flags media count drift as erp_to_shopify', () => {
+  const reconcile = shopifySource.slice(shopifySource.indexOf('async function reconcileProducts'));
+  assert.match(reconcile, /mediaCounts\.get\(row\.id\) \?\? 0/);
+  assert.match(reconcile, /match\.media\.length/);
+  assert.match(reconcile, /ourMediaCount !== shopifyMediaCount/);
+  assert.match(reconcile, /direction: 'erp_to_shopify', category: 'media'/);
+});
+
+test('S2.8 guard: external Shopify media edits surface as shopify_to_erp Info flags', () => {
+  const reconcile = shopifySource.slice(shopifySource.indexOf('async function reconcileProducts'));
+  assert.match(reconcile, /direction: 'shopify_to_erp', category: 'media'/);
+  assert.match(reconcile, /remoteIds\.some\(\(id\) => !localIds\.includes\(id\)\)/);
+});
+
+test('S2.8 guard: reconciliation repairs image_url from position-0 media', () => {
+  const reconcile = shopifySource.slice(shopifySource.indexOf('async function reconcileProducts'));
+  assert.match(reconcile, /set image_url = \(select src from product_media where product_id = p\.id and position = 0\)/);
+  assert.match(reconcile, /imageUrlRepairs/);
 });
 
 // ---------------------------------------------------------------------------

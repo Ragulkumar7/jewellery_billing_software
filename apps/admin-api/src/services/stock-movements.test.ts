@@ -4,6 +4,7 @@ import {
   listStockMovements,
   normalizeLimit,
   normalizeOffset,
+  classifyMovementBucket,
   DEFAULT_LIMIT,
   MAX_LIMIT,
 } from "./stock-movements.js";
@@ -22,7 +23,8 @@ function fakeClient(rows: any[] = []) {
 }
 
 function singleCall(client: { calls: ClientEntry[] }): ClientEntry {
-  const call = singleCall(client);
+  assert.equal(client.calls.length, 1, "expected exactly one query call");
+  const call = client.calls[0];
   assert.ok(call, "expected a query call");
   return call;
 }
@@ -110,8 +112,19 @@ test("maps quantity columns to numbers and keeps string dates", async () => {
   ]);
   const data = await listStockMovements(client, {});
   assert.equal(data.length, 1);
-  assert.equal(data[0].movement_type, "Sales Return");
-  assert.equal(data[0].quantity_change, 3);
-  assert.equal(data[0].resulting_qty, 12);
-  assert.equal(typeof data[0].created_at, "string");
+  const movement = data[0];
+  assert.ok(movement, "expected a movement");
+  assert.equal(movement.movement_type, "Sales Return");
+  assert.equal(movement.quantity_change, 3);
+  assert.equal(movement.resulting_qty, 12);
+  assert.equal(typeof movement.created_at, "string");
+});
+
+test("classifyMovementBucket maps each movement type to its bucket", () => {
+  assert.equal(classifyMovementBucket("Purchase Receipt"), "purchased");
+  assert.equal(classifyMovementBucket("Sale"), "sold");
+  assert.equal(classifyMovementBucket("Purchase Return"), "returned");
+  assert.equal(classifyMovementBucket("Sales Return"), "salesReturned");
+  assert.equal(classifyMovementBucket("Stock Adjustment"), "adjusted");
+  assert.equal(classifyMovementBucket("anything else"), "adjusted");
 });

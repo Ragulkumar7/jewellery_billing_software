@@ -10,22 +10,26 @@
     "build": "tsup src/index.ts --format esm",
     "start": "node dist/index.js",
     "check-types": "tsc --noEmit",
-    "test": "tsx --test src/services/pricing.test.ts src/services/pricing-compare-at-price.test.ts src/routes/catalog-regression.test.ts src/routes/catalog-helpers.test.ts src/routes/shopify-helpers.test.ts"
+    "test": "tsx --test src/services/pricing.test.ts src/services/pricing-compare-at-price.test.ts src/services/stock-movements.test.ts src/services/media.test.ts src/utils/patch-entries.test.ts src/security/cors.test.ts src/security/error-handler.test.ts src/security/rate-limit.test.ts src/security/webhook.test.ts src/security/config.test.ts src/security/authorization.test.ts src/security/scopes.test.ts src/routes/catalog-regression.test.ts src/routes/catalog-helpers.test.ts src/routes/catalog-seo.test.ts src/routes/catalog-media.test.ts src/routes/shopify-helpers.test.ts"
   },
   "dependencies": {
     "@repo/config": "workspace:*",
     "@repo/shopify": "workspace:*",
     "@repo/types": "workspace:*",
     "@repo/utils": "workspace:*",
+    "busboy": "^1.6.0",
     "compression": "^1.8.1",
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
+    "express-rate-limit": "^8.7.0",
     "helmet": "^8.3.0",
     "pg": "^8.16.3",
+    "sharp": "^0.35.4",
     "zod": "^4.4.3"
   },
   "devDependencies": {
+    "@types/busboy": "^1.5.4",
     "@types/compression": "^1.8.1",
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",

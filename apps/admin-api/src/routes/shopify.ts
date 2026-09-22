@@ -3,7 +3,8 @@ import { Router, type Request, type Response, type Router as RouterType } from '
 import { createShopifyClient, ShopifyApiError, type ShopifyConfig } from '@repo/shopify';
 import { env } from '@repo/config/env';
 import { pool } from '../db/pool.js';
-import { authenticate, requirePermission, type AuthenticatedRequest } from '../middleware/authorization.js';
+import { authenticate, requireScope, type AuthenticatedRequest } from '../middleware/authorization.js';
+import { HttpError } from '../middleware/http-error.js';
 import { calculateFinalPrice, calculateUnitPrice, getCurrentSilverRate, isSilverRateValid, type PriceComponents } from '../services/pricing.js';
 import { normalizeTags, slugifyHandle } from './catalog.js';
 
@@ -16,9 +17,10 @@ export const productQuery = `query Products($cursor: String) {
   products(first: 250, after: $cursor) {
     pageInfo { hasNextPage endCursor }
     edges { node {
-      id title status descriptionHtml vendor productType handle tags
+      id title status descriptionHtml vendor productType handle tags seo { title description }
+      media(first: 50) { edges { node { id alt } } }
       collections(first: 50) { edges { node { id } } }
-      variants(first: 10) { edges { node { id sku price barcode compareAtPrice inventoryQuantity inventoryItem { id } metafields(namespace: "jewellery", first: 20) { edges { node { key value } } } } } }
+      variants(first: 10) { edges { node { id sku price barcode compareAtPrice inventoryQuantity inventoryItem { id tracked } metafields(namespace: "jewellery", first: 20) { edges { node { key value } } } } } }
     } }
   }
 }`;
@@ -60,7 +62,7 @@ const orderQueryNoCustomer = `query Orders($cursor: String) {
 const locationsQuery = `query Locations { locations(first: 10) { edges { node { id name } } } }`;
 export const productSetMutation = `mutation ProductSet($identifier: ProductSetIdentifiers, $input: ProductSetInput!, $key: String!) {
   productSet(identifier: $identifier, input: $input) @idempotent(key: $key) {
-    product { id title status variants(first: 10) { edges { node { id sku price inventoryItem { id } } } } }
+    product { id title status variants(first: 10) { edges { node { id sku price inventoryItem { id } } } } media(first: 50) { edges { node { id alt } } } }
     userErrors { field message }
   }
 }`;
@@ -88,8 +90,8 @@ const inventoryQuantityMutation = `mutation SetInventory($input: InventorySetQua
 type PageInfo = { hasNextPage: boolean; endCursor: string | null };
 type EdgeResult<T> = { pageInfo: PageInfo; edges: { node: T }[] };
 
-type ShopifyVariant = { id: string; sku: string | null; price: string; barcode: string | null; compareAtPrice: string | null; grams: number | null; inventoryQuantity: number | null; inventoryItem: { id: string } | null; metafields: { edges: { node: { key: string; value: string } }[] } };
-type ShopifyProduct = { id: string; title: string; status: string; descriptionHtml: string | null; vendor: string | null; productType: string | null; handle: string | null; tags: string[]; collections: { edges: { node: { id: string } }[] }; variants: { edges: { node: ShopifyVariant }[] } };
+type ShopifyVariant = { id: string; sku: string | null; price: string; barcode: string | null; compareAtPrice: string | null; grams: number | null; inventoryQuantity: number | null; inventoryItem: { id: string; tracked: boolean } | null; metafields: { edges: { node: { key: string; value: string } }[] } };
+type ShopifyProduct = { id: string; title: string; status: string; descriptionHtml: string | null; vendor: string | null; productType: string | null; handle: string | null; tags: string[]; seo: { title: string | null; description: string | null } | null; media: { edges: { node: { id: string; alt: string | null } }[] }; collections: { edges: { node: { id: string } }[] }; variants: { edges: { node: ShopifyVariant }[] } };
 type ShopifyProductResponse = { products: { pageInfo: PageInfo; edges: { node: ShopifyProduct }[] } };
 type ShopifyCollection = { id: string; handle: string; title: string };
 type ShopifyCollectionsResponse = { collections: { pageInfo: PageInfo; edges: { node: ShopifyCollection }[] } };
@@ -98,7 +100,7 @@ type ShopifyCustomerResponse = { customers: { pageInfo: PageInfo; edges: { node:
 type ShopifyOrder = { id: string; name: string; createdAt: string; displayFinancialStatus: string; displayFulfillmentStatus: string | null; totalPriceSet: { shopMoney: { amount: string; currencyCode: string } }; customer: { id: string; displayName: string; email: string | null } | null; lineItems: { edges: { node: { sku: string | null; quantity: number } }[] } };
 type ShopifyOrderNoCustomer = Omit<ShopifyOrder, 'customer'>;
 type ShopifyOrderResponse = { orders: { pageInfo: PageInfo; edges: { node: ShopifyOrder }[] } };
-type ShopifyProductSetResponse = { productSet: { product: { id: string; title: string; status: string; variants: { edges: { node: { id: string; sku: string | null; price: string; inventoryItem: { id: string } | null } }[] } } | null; userErrors: { field: string[] | null; message: string }[] } };
+type ShopifyProductSetResponse = { productSet: { product: { id: string; title: string; status: string; variants: { edges: { node: { id: string; sku: string | null; price: string; inventoryItem: { id: string } | null } }[] }; media: { edges: { node: { id: string; alt: string | null } }[] } } | null; userErrors: { field: string[] | null; message: string }[] } };
 
 type SkuMatch = {
   sku: string;
@@ -109,6 +111,7 @@ type SkuMatch = {
   barcode: string | null;
   compareAtPrice: string | null;
   inventoryQuantity: number | null;
+  inventoryTracked: boolean | null;
   status: string;
   productTitle: string;
   descriptionHtml: string | null;
@@ -116,6 +119,8 @@ type SkuMatch = {
   productType: string | null;
   handle: string | null;
   tags: string[];
+  seo: { title: string | null; description: string | null } | null;
+  media: { id: string; alt: string | null }[];
   collectionIds: string[];
   jewelleryMetafields: Map<string, string>;
 };
@@ -169,6 +174,7 @@ export function buildSkuMap(products: ShopifyProduct[]): Map<string, SkuMatch> {
         barcode: variant.barcode ?? null,
         compareAtPrice: variant.compareAtPrice ?? null,
         inventoryQuantity: variant.inventoryQuantity,
+        inventoryTracked: variant.inventoryItem?.tracked ?? null,
         status: product.status,
         productTitle: product.title,
         descriptionHtml: product.descriptionHtml ?? null,
@@ -176,6 +182,8 @@ export function buildSkuMap(products: ShopifyProduct[]): Map<string, SkuMatch> {
         productType: product.productType ?? null,
         handle: product.handle ?? null,
         tags: Array.isArray(product.tags) ? product.tags : [],
+        seo: product.seo ? { title: product.seo.title ?? null, description: product.seo.description ?? null } : null,
+        media: Array.isArray(product.media?.edges) ? product.media.edges.map((edge) => edge.node) : [],
         collectionIds: Array.isArray(product.collections?.edges) ? product.collections.edges.map((edge) => edge.node.id) : [],
         jewelleryMetafields: new Map((variant.metafields?.edges ?? []).map((edge) => [edge.node.key, edge.node.value])),
       });
@@ -185,9 +193,9 @@ export function buildSkuMap(products: ShopifyProduct[]): Map<string, SkuMatch> {
 }
 
 async function getSilverRate(): Promise<number> {
-  if (!pool) throw new ShopifyApiError('DATABASE_URL is not configured');
+  if (!pool) throw new HttpError(503, 'DATABASE_URL is not configured');
   const rate = await getCurrentSilverRate(pool);
-  if (!isSilverRateValid(rate)) throw new ShopifyApiError('Silver rate is not configured. Set a rate before syncing prices.');
+  if (!isSilverRateValid(rate)) throw new HttpError(400, 'Silver rate is not configured. Set a rate before syncing prices.');
   return rate;
 }
 
@@ -235,7 +243,53 @@ export function buildJewelleryMetafields(product: Record<string, any>, variantId
   return metafields;
 }
 
-export function buildProductSetInput(product: Record<string, any>, price: number, variantId: string | null, shopifyCollectionIds: string[] = []) {
+export type CreateMediaInput = {
+  alt?: string;
+  id?: string;
+  originalSource?: string;
+};
+
+// FileSetInput forbids combining id with originalSource: known media updates in
+// place via id, new media is created via originalSource. Rows with a gid (the
+// file already exists on Shopify from fileCreate) attach by id — synced rows
+// update in place, and pending rows attach the already-uploaded file without
+// re-upload. Null-gid rows (legacy) point Shopify at the stored src.
+// `originalSource` accepts URLs (external/staged/CDN) only — a gid is invalid.
+export function buildMediaFiles(media: Array<{ src: string; alt?: string | null; shopifyMediaId?: string | null; syncStatus?: string | null }>): CreateMediaInput[] {
+  return media.map((row) => {
+    const alt = String(row.alt ?? '').trim().slice(0, 255);
+    const altField = alt ? { alt } : {};
+    if (row.shopifyMediaId) return { ...altField, id: row.shopifyMediaId };
+    return { ...altField, originalSource: row.src };
+  });
+}
+
+// S2.12: after a stale-media error, recreate rows whose id is gone; keep healthy ids for in-place updates.
+export function buildRecoveryFiles(mediaRows: Array<{ src: string; alt: string | null; shopify_media_id: string | null; sync_status: string | null }>, staleIds: string[]): CreateMediaInput[] {
+  const staleKeys = new Set(staleIds.map((id) => mediaIdKey(id) ?? id));
+  return buildMediaFiles(
+    mediaRows.map((row) => ({
+      src: row.src,
+      alt: row.alt,
+      shopifyMediaId: row.shopify_media_id && staleKeys.has(mediaIdKey(row.shopify_media_id) ?? '') ? null : row.shopify_media_id,
+      syncStatus: row.sync_status,
+    })),
+  );
+}
+
+export type SeoInput = { title?: string; description?: string };
+
+// S2.4 fallback rule: title -> name, description -> first 160 chars, hard limits 70/320.
+export function buildSeoInput(product: Record<string, any>): SeoInput {
+  const title = String(product.seo_title ?? '').trim() || String(product.name ?? '').trim();
+  const description = String(product.seo_description ?? '').trim() || String(product.description ?? '').replace(/\s+/g, ' ').trim().slice(0, 160);
+  return {
+    ...(title.slice(0, 70) ? { title: title.slice(0, 70) } : {}),
+    ...(description.slice(0, 320) ? { description: description.slice(0, 320) } : {}),
+  };
+}
+
+export function buildProductSetInput(product: Record<string, any>, price: number, variantId: string | null, shopifyCollectionIds: string[] = [], files: CreateMediaInput[] = [], seo: SeoInput = buildSeoInput(product)) {
   const sku = String(product.sku ?? '').trim();
   const variant: Record<string, unknown> = {
     ...(variantId ? { id: variantId } : {}),
@@ -257,6 +311,9 @@ export function buildProductSetInput(product: Record<string, any>, price: number
   };
   if (handle) input.handle = handle;
   if (shopifyCollectionIds.length) input.collections = shopifyCollectionIds;
+  // S2.12 P8: an empty files list is replace semantics — clears ALL remote media when the ERP gallery is emptied.
+  input.files = files;
+  if (seo.title || seo.description) input.seo = seo;
   const descriptionHtml = buildDescriptionHtml(product);
   if (descriptionHtml) input.descriptionHtml = descriptionHtml;
   return input;
@@ -271,6 +328,43 @@ export function buildProductSetVariables(
   const variables: Record<string, unknown> = { input, key };
   if (shopifyProductId) variables.identifier = { id: shopifyProductId };
   return variables;
+}
+
+// S2.12 stale media id helpers. Shopify reports missing files as
+// `Media ids [<numeric>] do not exist` — ids are the numeric postfixes of the gids stored on product_media.
+export function mediaIdKey(id: string | null | undefined): string | null {
+  if (!id) return null;
+  const match = /(\d+)\s*$/.exec(String(id).trim().replace(/[\[\],]/g, ''));
+  return match?.[1] ?? null;
+}
+
+export function parseStaleMediaIds(message: string): string[] {
+  const match = /Media ids?\s*\[([^\]]*)\]\s*do(?:es)? not exist/i.exec(message);
+  return (match?.[1] ?? '').split(',').map((raw) => raw.trim()).filter(Boolean);
+}
+
+// Untracked variants always report inventoryQuantity as 0, so without this they
+// would look perpetually out of sync and churn inventory pushes on every sync.
+export function isInventoryInSync(match: SkuMatch | null | undefined, targetQty: number): boolean {
+  return !match || match.inventoryTracked === false || (match.inventoryQuantity ?? null) === targetQty;
+}
+
+// S2.12: number_decimal metafields round-trip through Shopify's decimal
+// formatting ("20" is returned as "20.0"), so the fast-path comparison for that
+// type must be numeric — otherwise a fully-synced product never hits the no-op
+// gate and churns a product_set log on every sync.
+export function metafieldsInSync(desired: ReadonlyArray<Record<string, unknown>>, existing: ReadonlyMap<string, string>): boolean {
+  return desired.every((mf) => {
+    const value = mf.value === null || mf.value === undefined ? '' : String(mf.value).trim();
+    const remote = existing.get(String(mf.key));
+    if (remote === value) return true;
+    if (mf.type === 'number_decimal') {
+      const localNum = Number(value);
+      const remoteNum = Number(remote);
+      return Number.isFinite(localNum) && Number.isFinite(remoteNum) && localNum === remoteNum;
+    }
+    return false;
+  });
 }
 
 async function insertLog(input: LogInput) {
@@ -316,7 +410,7 @@ function shopifyConfig(): ShopifyConfig | null {
 
 function clientOrThrow() {
   const config = shopifyConfig();
-  if (!config) throw new ShopifyApiError('Shopify is not configured. Set SHOPIFY_STORE_DOMAIN and SHOPIFY_ADMIN_ACCESS_TOKEN.');
+  if (!config) throw new HttpError(503, 'Shopify is not configured. Set SHOPIFY_STORE_DOMAIN and SHOPIFY_ADMIN_ACCESS_TOKEN.');
   return createShopifyClient(config);
 }
 
@@ -326,7 +420,7 @@ async function resolveShopifyLocation(client: ReturnType<typeof createShopifyCli
   return data.locations.edges[0]?.node.id ?? null;
 }
 
-protectedRouter.get('/api/shopify/status', authenticate, requirePermission('sync.shopify.view'), async (_req, res) => {
+protectedRouter.get('/api/shopify/status', authenticate, requireScope('sync.shopify.view'), async (_req, res) => {
   const config = shopifyConfig();
   if (!config) return res.json({ success: true, data: { configured: false, connected: false, message: 'Shopify credentials are not configured' } });
   try {
@@ -337,7 +431,7 @@ protectedRouter.get('/api/shopify/status', authenticate, requirePermission('sync
   }
 });
 
-protectedRouter.post('/api/shopify/sync/:scope', authenticate, requirePermission('sync.shopify.execute'), async (req: AuthenticatedRequest, res, next) => {
+protectedRouter.post('/api/shopify/sync/:scope', authenticate, requireScope('sync.shopify.execute'), async (req: AuthenticatedRequest, res, next) => {
   const rawScope = req.params.scope;
   const scope = typeof rawScope === 'string' ? rawScope.toLowerCase() : '';
   if (!scopeSchema.has(scope)) return res.status(400).json({ success: false, message: 'Invalid sync scope' });
@@ -349,7 +443,7 @@ protectedRouter.post('/api/shopify/sync/:scope', authenticate, requirePermission
   } catch (error) { return next(error); }
 });
 
-protectedRouter.post('/api/shopify/sync/product/:id', authenticate, requirePermission('sync.shopify.execute'), async (req, res, next) => {
+protectedRouter.post('/api/shopify/sync/product/:id', authenticate, requireScope('sync.shopify.execute'), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: 'DATABASE_URL is not configured' });
   try {
     const product = (await pool.query('select * from products where id = $1', [req.params.id])).rows[0];
@@ -359,14 +453,14 @@ protectedRouter.post('/api/shopify/sync/product/:id', authenticate, requirePermi
   } catch (error) { return next(error); }
 });
 
-protectedRouter.get('/api/shopify/reconcile', authenticate, requirePermission('sync.shopify.view'), async (_req, res, next) => {
+protectedRouter.get('/api/shopify/reconcile', authenticate, requireScope('sync.shopify.view'), async (_req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: 'DATABASE_URL is not configured' });
   try {
     return res.json({ success: true, data: await reconcileProducts(clientOrThrow()) });
   } catch (error) { return next(error); }
 });
 
-protectedRouter.get('/api/shopify/logs', authenticate, requirePermission('sync.shopify.view'), async (req, res, next) => {
+protectedRouter.get('/api/shopify/logs', authenticate, requireScope('sync.shopify.view'), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: 'DATABASE_URL is not configured' });
   try {
     const limit = Math.min(Math.max(Number(req.query.limit) || 100, 1), 500);
@@ -381,7 +475,7 @@ protectedRouter.get('/api/shopify/logs', authenticate, requirePermission('sync.s
   } catch (error) { return next(error); }
 });
 
-protectedRouter.get('/api/shopify/flags', authenticate, requirePermission('sync.shopify.view'), async (_req, res, next) => {
+protectedRouter.get('/api/shopify/flags', authenticate, requireScope('sync.shopify.view'), async (_req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: 'DATABASE_URL is not configured' });
   try {
     const { rows } = await pool.query('select * from shopify_sync_flags order by created_at desc limit 200');
@@ -389,7 +483,7 @@ protectedRouter.get('/api/shopify/flags', authenticate, requirePermission('sync.
   } catch (error) { return next(error); }
 });
 
-protectedRouter.post('/api/shopify/flags/:id/resolve', authenticate, requirePermission('sync.shopify.execute'), async (req, res, next) => {
+protectedRouter.post('/api/shopify/flags/:id/resolve', authenticate, requireScope('sync.shopify.execute'), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: 'DATABASE_URL is not configured' });
   try {
     await pool.query("update shopify_sync_flags set status = 'Resolved', resolved_at = now() where id = $1", [req.params.id]);
@@ -436,6 +530,22 @@ async function pushLocalProduct(client: ReturnType<typeof createShopifyClient>, 
   const erpDescriptionHtml = buildDescriptionHtml(product);
   const desiredMetafields = existing ? buildJewelleryMetafields(product, existing.variantId) : [];
 
+  const mediaResult = await pool.query(
+    `select id, src, alt, position, shopify_media_id, sync_status from product_media where product_id = $1 order by position`,
+    [product.id],
+  );
+  const mediaRows = mediaResult.rows as Array<{ id: string; src: string; alt: string | null; position: number; shopify_media_id: string | null; sync_status: string }>;
+  const mediaFiles = buildMediaFiles(mediaRows.map((row) => ({ src: row.src, alt: row.alt, shopifyMediaId: row.shopify_media_id, syncStatus: row.sync_status })));
+  const seo = buildSeoInput(product);
+  const mediaInSync =
+    !!existing &&
+    mediaRows.length === existing.media.length &&
+    mediaRows.every((row, index) => {
+      const remote = existing.media[index];
+      return remote !== undefined && remote.id === row.shopify_media_id && row.sync_status === 'synced';
+    });
+  const seoInSync = !!existing && (existing.seo?.title ?? null) === (seo.title ?? null) && (existing.seo?.description ?? null) === (seo.description ?? null);
+
   // No-op fast path: the Shopify side already matches the ERP state. Persist any
   // missing mapping IDs so persistent sync works, without writing to Shopify.
   if (
@@ -443,7 +553,7 @@ async function pushLocalProduct(client: ReturnType<typeof createShopifyClient>, 
     Math.abs(existing.price - price) <= 0.01 &&
     existing.productTitle === String(product.name) &&
     existing.status === targetStatus &&
-    (existing.inventoryQuantity ?? null) === targetQty &&
+    isInventoryInSync(existing, targetQty) &&
     existing.vendor === String(product.vendor || 'Opal Line') &&
     existing.productType === String(product.product_type || product.category || 'Silver') &&
     (!erpHandle || existing.handle === erpHandle) &&
@@ -452,7 +562,9 @@ async function pushLocalProduct(client: ReturnType<typeof createShopifyClient>, 
     (product.barcode ? (existing.barcode ?? null) === String(product.barcode) : true) &&
     (Number(product.compare_at_price) > 0 ? Number(existing.compareAtPrice) === Number(product.compare_at_price) : true) &&
     (shopifyCollectionIds.length ? setsEqual(existing.collectionIds, shopifyCollectionIds) : true) &&
-    desiredMetafields.every((mf) => existing.jewelleryMetafields.get(String(mf.key)) === String(mf.value)) &&
+    metafieldsInSync(desiredMetafields, existing.jewelleryMetafields) &&
+    mediaInSync &&
+    seoInSync &&
     productId &&
     variantId
   ) {
@@ -471,8 +583,8 @@ async function pushLocalProduct(client: ReturnType<typeof createShopifyClient>, 
   }
   if (productId && !variantId) throw new ShopifyApiError(`Cannot sync ${product.name}: Shopify product has no variant`);
 
-  const applySet = async (id: string | null) => {
-    const input = buildProductSetInput(product, price, id ? variantId : null, shopifyCollectionIds);
+  const applySet = async (id: string | null, files: CreateMediaInput[] = mediaFiles) => {
+    const input = buildProductSetInput(product, price, id ? variantId : null, shopifyCollectionIds, files, seo);
     const key = `opalline:${product.id}:${id ?? 'new'}:${price.toFixed(2)}:${contentFingerprint(input)}`;
     const result = await client.query<ShopifyProductSetResponse>(productSetMutation, buildProductSetVariables(input, key, id));
     const errors = result.productSet.userErrors;
@@ -481,21 +593,52 @@ async function pushLocalProduct(client: ReturnType<typeof createShopifyClient>, 
     return result.productSet.product;
   };
 
+  const failMediaSync = async (message: string) => {
+    if (!pool) return;
+    await pool.query(
+      `update product_media set sync_status = 'failed' where product_id = $1 and sync_status = 'pending'`,
+      [product.id],
+    );
+    await insertLog({ type: 'Media', name: product.name, status: 'Failed', error: message, direction: 'export', operation: 'set:media', entityId: product.id });
+  };
+
   let createdProduct: Awaited<ReturnType<typeof applySet>>;
   try {
-    createdProduct = productId ? await applySet(productId) : await applySet(null);
+    try {
+      createdProduct = productId ? await applySet(productId) : await applySet(null);
+    } catch (error) {
+      if (!(error instanceof ShopifyApiError) || !/Product does not exist|Variant does not exist/i.test(error.message)) throw error;
+      // Stored Shopify reference is stale. Relink by SKU when possible, otherwise recreate.
+      if (existing) {
+        productId = existing.productId;
+        variantId = existing.variantId;
+        inventoryItemId = existing.inventoryItemId;
+        createdProduct = await applySet(productId);
+      } else {
+        productId = null;
+        variantId = null;
+        createdProduct = await applySet(null);
+      }
+    }
   } catch (error) {
-    if (!(error instanceof ShopifyApiError) || !/Product does not exist|Variant does not exist/i.test(error.message)) throw error;
-    // Stored Shopify reference is stale. Relink by SKU when possible, otherwise recreate.
-    if (existing) {
-      productId = existing.productId;
-      variantId = existing.variantId;
-      inventoryItemId = existing.inventoryItemId;
-      createdProduct = await applySet(productId);
+    if (mediaRows.length) {
+      const staleIds = error instanceof ShopifyApiError ? parseStaleMediaIds(error.message) : [];
+      if (!staleIds.length || !productId) {
+        await failMediaSync(error instanceof Error ? error.message : 'Media sync failed');
+        throw error;
+      }
+      // S2.12 stale remote media ids self-heal: rows whose stored id is gone are
+      // recreated from ERP source, healthy rows keep their id; one retry persists new ids.
+      const recoveryFiles = buildRecoveryFiles(mediaRows, staleIds);
+      try {
+        createdProduct = await applySet(productId, recoveryFiles);
+        await insertLog({ type: 'Media', name: product.name, status: 'Synced', error: `Recovered stale media ids [${staleIds.join(', ')}]`, direction: 'export', operation: 'media_recovered', entityId: product.id });
+      } catch (recoveryError) {
+        await failMediaSync(recoveryError instanceof Error ? recoveryError.message : 'Media sync recovery failed');
+        throw recoveryError;
+      }
     } else {
-      productId = null;
-      variantId = null;
-      createdProduct = await applySet(null);
+      throw error;
     }
   }
 
@@ -510,6 +653,37 @@ async function pushLocalProduct(client: ReturnType<typeof createShopifyClient>, 
      where id = $5`,
     [productId, variantId, inventoryItemId, locationId, product.id],
   );
+
+  // Returned media edges map to local rows by position order (files were sent in the same order).
+  // Fewer edges than sent = Shopify still processing async media: mark pending rows failed, S2.8 repairs.
+  const returnedMedia = createdProduct.media?.edges ?? [];
+  if (mediaRows.length) {
+    if (returnedMedia.length >= mediaRows.length) {
+      for (let i = 0; i < mediaRows.length; i++) {
+        const local = mediaRows[i];
+        const remote = returnedMedia[i]?.node;
+        if (!local || !remote) continue;
+        await pool.query(
+          `update product_media set shopify_media_id = $1, sync_status = 'synced', synced_at = now() where id = $2`,
+          [remote.id, local.id],
+        );
+      }
+    } else {
+      await pool.query(
+        `update product_media set sync_status = 'failed' where product_id = $1 and sync_status = 'pending'`,
+        [product.id],
+      );
+      await insertLog({
+        type: 'Media',
+        name: product.name,
+        status: 'Failed',
+        error: `Media sync returned ${returnedMedia.length} edge(s) for ${mediaRows.length} row(s)`,
+        direction: 'export',
+        operation: 'set:media',
+        entityId: product.id,
+      });
+    }
+  }
 
   if (variantId) {
     try {
@@ -530,7 +704,7 @@ async function pushLocalProduct(client: ReturnType<typeof createShopifyClient>, 
   // so our own ledger writes don't churn the store, but external drift is corrected.
   let inventoryChanged = false;
   const previousQty = existing?.inventoryQuantity ?? null;
-  if (inventoryItemId && locationId) {
+  if (inventoryItemId && locationId && existing?.inventoryTracked !== false) {
     const desired = Math.max(Number(product.stock_qty || 0), 0);
     if (previousQty === null || previousQty !== desired) {
       const invResult = await client.query<{ inventorySetQuantities: { userErrors: { field: string[] | null; message: string }[] } }>(inventoryQuantityMutation, { input: { name: 'available', reason: 'correction', quantities: [{ inventoryItemId, locationId, quantity: desired, changeFromQuantity: previousQty && previousQty > 0 ? previousQty : null }] }, key: `opalline:inv:${inventoryItemId}:${desired}` });
@@ -668,8 +842,9 @@ async function syncInventory(client: ReturnType<typeof createShopifyClient>) {
       }
       const shopifyStock = match.inventoryQuantity ?? null;
       const ourStock = Number(product.stock_qty);
-      records.push({ sku: product.sku, name: product.name, ourStock, shopifyStock, difference: shopifyStock === null ? null : ourStock - shopifyStock });
-      if (shopifyStock === null || shopifyStock === ourStock || !match.inventoryItemId) continue;
+      const tracked = match.inventoryTracked !== false;
+      records.push({ sku: product.sku, name: product.name, ourStock, shopifyStock, difference: shopifyStock === null || !tracked ? null : ourStock - shopifyStock });
+      if (shopifyStock === null || shopifyStock === ourStock || !match.inventoryItemId || !tracked) continue;
       const result = await client.query<{ inventorySetQuantities: { userErrors: { field: string[] | null; message: string }[] } }>(inventoryQuantityMutation, { input: { name: 'available', reason: 'correction', quantities: [{ inventoryItemId: match.inventoryItemId, locationId: selectedLocation.id, quantity: ourStock, changeFromQuantity: shopifyStock && shopifyStock > 0 ? shopifyStock : null }] }, key: `opalline:inv:${match.inventoryItemId}:${ourStock}` });
       const errors = result.inventorySetQuantities.userErrors;
       if (errors.length) {
@@ -919,9 +1094,23 @@ async function reconcileProducts(client: ReturnType<typeof createShopifyClient>)
   const missingInBilling: { sku: string; title: string; price: number; inventoryQuantity: number | null }[] = [];
   const priceMismatch: { sku: string; name: string; ourPrice: number; shopifyPrice: number; diff: number }[] = [];
   const inventoryMismatch: { sku: string; name: string; ourStock: number; shopifyStock: number | null; difference: number | null }[] = [];
+  const mediaMismatch: { sku: string; name: string; ourCount: number; shopifyCount: number }[] = [];
+  const mediaExternalEdit: { sku: string; name: string; count: number }[] = [];
 
-  const localBySku = new Map<string, { sku: string; name: string; net_weight: number; making_charge: number; stone_charge: number; other_charge: number; gst_rate: number; stock_qty: number; status: string }>();
+  const localBySku = new Map<string, { id: string; sku: string; name: string; net_weight: number; making_charge: number; stone_charge: number; other_charge: number; gst_rate: number; stock_qty: number; status: string }>();
   for (const row of localWithSku) localBySku.set(String(row.sku).toLowerCase(), row);
+
+  const mediaCountRows = (await pool.query('select product_id, count(*)::int as count from product_media group by product_id')).rows as { product_id: string; count: number }[];
+  const mediaCounts = new Map(mediaCountRows.map((r) => [r.product_id, r.count]));
+  const mediaIdRows = (await pool.query('select product_id, array_agg(shopify_media_id order by position) as ids from product_media where shopify_media_id is not null group by product_id')).rows as { product_id: string; ids: string[] }[];
+  const shopifyIdsByProduct = new Map(mediaIdRows.map((r) => [r.product_id, r.ids]));
+
+  const { rowCount } = await pool.query(
+    `update products p
+     set image_url = (select src from product_media where product_id = p.id and position = 0)
+     where image_url is distinct from (select src from product_media where product_id = p.id and position = 0)`,
+  );
+  const imageUrlRepairs = rowCount ?? 0;
 
   for (const [, match] of skuMap) {
     const row = localBySku.get(match.sku.toLowerCase());
@@ -935,7 +1124,20 @@ async function reconcileProducts(client: ReturnType<typeof createShopifyClient>)
     if (priceDiff > 0.01) priceMismatch.push({ sku: row.sku, name: row.name, ourPrice, shopifyPrice: match.price, diff: Math.round((ourPrice - match.price) * 100) / 100 });
     const ourStock = Number(row.stock_qty);
     const shopifyStock = match.inventoryQuantity;
-    if (shopifyStock !== null && ourStock !== shopifyStock) inventoryMismatch.push({ sku: row.sku, name: row.name, ourStock, shopifyStock, difference: ourStock - shopifyStock });
+    if (shopifyStock !== null && match.inventoryTracked !== false && ourStock !== shopifyStock) inventoryMismatch.push({ sku: row.sku, name: row.name, ourStock, shopifyStock, difference: ourStock - shopifyStock });
+    const ourMediaCount = mediaCounts.get(row.id) ?? 0;
+    const shopifyMediaCount = match.media.length;
+    if (ourMediaCount !== shopifyMediaCount) {
+      mediaMismatch.push({ sku: row.sku, name: row.name, ourCount: ourMediaCount, shopifyCount: shopifyMediaCount });
+      await insertFlag({ productId: row.id, productSku: row.sku, direction: 'erp_to_shopify', category: 'media', severity: 'Warning', shopifyValue: String(shopifyMediaCount), ourValue: String(ourMediaCount), remarks: `Media count differs from Shopify (ERP ${ourMediaCount} vs Shopify ${shopifyMediaCount}); ERP is authoritative and restores the image set on the next sync.` });
+    } else if (ourMediaCount > 0) {
+      const localIds = shopifyIdsByProduct.get(row.id) ?? [];
+      const remoteIds = match.media.map((m) => m.id);
+      if (localIds.length === ourMediaCount && remoteIds.length === ourMediaCount && (remoteIds.some((id) => !localIds.includes(id)) || localIds.some((id) => !remoteIds.includes(id)))) {
+        mediaExternalEdit.push({ sku: row.sku, name: row.name, count: ourMediaCount });
+        await insertFlag({ productId: row.id, productSku: row.sku, direction: 'shopify_to_erp', category: 'media', severity: 'Info', remarks: 'Media changed externally in Shopify (e.g. deleted); ERP is authoritative and restores the image set on the next sync.' });
+      }
+    }
   }
 
   for (const row of localWithSku) {
@@ -955,6 +1157,9 @@ async function reconcileProducts(client: ReturnType<typeof createShopifyClient>)
       missingInBilling: missingInBilling.length,
       priceMismatch: priceMismatch.length,
       inventoryMismatch: inventoryMismatch.length,
+      mediaMismatch: mediaMismatch.length,
+      mediaExternalEdit: mediaExternalEdit.length,
+      imageUrlRepairs,
     },
     details: {
       matched: matched.slice(0, 200),
@@ -962,6 +1167,8 @@ async function reconcileProducts(client: ReturnType<typeof createShopifyClient>)
       missingInBilling: missingInBilling.slice(0, 200),
       priceMismatch: priceMismatch.slice(0, 200),
       inventoryMismatch: inventoryMismatch.slice(0, 200),
+      mediaMismatch: mediaMismatch.slice(0, 200),
+      mediaExternalEdit: mediaExternalEdit.slice(0, 200),
     },
   };
 }
@@ -1015,15 +1222,20 @@ async function syncEverything(client: ReturnType<typeof createShopifyClient>) {
   return { collections: await syncCollections(client), products: await syncProducts(client), inventory: await syncInventory(client), customers: await syncCustomers(client), orders: await syncOrders(client) };
 }
 
-function verifyWebhook(req: Request) {
-  const secret = env.SHOPIFY_WEBHOOK_SECRET;
-  const hmac = req.header('x-shopify-hmac-sha256');
-  const rawBody = (req as Request & { rawBody?: Buffer }).rawBody;
-  if (!secret || !hmac || !rawBody) return false;
+// Pure Shopify webhook HMAC verifier (raw body + signature + secret). Exported
+// for tests. Fails closed: missing secret/header/body or a mismatched signature
+// all return false.
+export function verifyShopifyWebhookSignature(rawBody: Buffer | undefined, hmac: string | undefined, secret: string | undefined): boolean {
+  if (!secret || !hmac || !rawBody || !rawBody.length) return false;
   const expected = createHmac('sha256', secret).update(rawBody).digest('base64');
   const actual = Buffer.from(hmac, 'utf8');
   const expectedBuffer = Buffer.from(expected, 'utf8');
   return actual.length === expectedBuffer.length && timingSafeEqual(actual, expectedBuffer);
+}
+
+function verifyWebhook(req: Request) {
+  const rawBody = (req as Request & { rawBody?: Buffer }).rawBody;
+  return verifyShopifyWebhookSignature(rawBody, req.header('x-shopify-hmac-sha256'), env.SHOPIFY_WEBHOOK_SECRET);
 }
 
 async function handleCustomerWebhook(topic: string, payload: Record<string, any>) {

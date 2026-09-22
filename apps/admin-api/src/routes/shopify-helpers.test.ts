@@ -9,6 +9,13 @@ import {
   buildProductSetInput,
   buildProductSetVariables,
   buildSkuMap,
+  buildMediaFiles,
+  buildRecoveryFiles,
+  buildSeoInput,
+  isInventoryInSync,
+  metafieldsInSync,
+  mediaIdKey,
+  parseStaleMediaIds,
   productQuery,
   productSetMutation,
 } from './shopify.js';
@@ -227,12 +234,222 @@ test('S1-F002: buildSkuMap carries descriptionHtml so the no-op fast path can co
       productType: 'Bangles',
       handle: 'silver-bangle',
       tags: [],
+      seo: null,
+      media: { edges: [] },
       collections: { edges: [] },
-      variants: { edges: [{ node: { id: 'gid://shopify/ProductVariant/1', sku: 'SB-001', price: '100.00', barcode: null, compareAtPrice: null, grams: null, inventoryQuantity: 5, inventoryItem: { id: 'gid://shopify/InventoryItem/1' }, metafields: { edges: [] } } }] },
+      variants: { edges: [{ node: { id: 'gid://shopify/ProductVariant/1', sku: 'SB-001', price: '100.00', barcode: null, compareAtPrice: null, grams: null, inventoryQuantity: 5, inventoryItem: { id: 'gid://shopify/InventoryItem/1', tracked: true }, metafields: { edges: [] } } }] },
     },
   ];
   const skuMap = buildSkuMap(products as Parameters<typeof buildSkuMap>[0]);
   const match = skuMap.get('sb-001');
   assert.ok(match);
   assert.equal(match.descriptionHtml, '<p>A bangle</p>');
+});
+
+// ---------------------------------------------------------------------------
+// S2.4: product media + SEO sync helpers
+// ---------------------------------------------------------------------------
+test('S2.4: product query fetches seo and media edges for the no-op fast path', () => {
+  assert.match(productQuery, /\bseo\s*\{\s*title\s+description\s*\}/);
+  assert.match(productQuery, /media\(first: 50\)/);
+  assert.match(productQuery, /edges\s*\{\s*node\s*\{\s*id\s+alt\s*\}\s*\}/);
+});
+
+test('S2.4: productSet mutation returns media edges so shopify_media_id can persist', () => {
+  assert.match(productSetMutation, /media\(first: 50\)\s*\{\s*edges\s*\{\s*node\s*\{\s*id\s+alt\s*\}\s*\}\s*\}/);
+});
+
+const mediaRowFixtures = [
+  { src: 'https://cdn.shopify.com/p/a.jpg', alt: 'Silver Bangle main', syncStatus: 'pending' },
+  { src: 'https://cdn.shopify.com/p/b.jpg', alt: '', syncStatus: 'synced', shopifyMediaId: 'gid://shopify/MediaImage/11' },
+];
+
+test('S2.4: buildMediaFiles maps pending rows to Shopify uploads via the stored src (no gid yet)', () => {
+  const files = buildMediaFiles(mediaRowFixtures);
+  assert.equal(files.length, 2);
+  assert.equal(files[0]?.alt, 'Silver Bangle main');
+  assert.equal(files[0]?.originalSource, 'https://cdn.shopify.com/p/a.jpg');
+  assert.equal('id' in (files[0] ?? {}), false, 'a pending row without a gid is uploaded from its src');
+});
+
+test('S2.4: buildMediaFiles truncates alt beyond 255 characters', () => {
+  const longAlt = 'a'.repeat(400);
+  const [file] = buildMediaFiles([{ src: 'https://cdn.shopify.com/p/c.jpg', alt: longAlt }]);
+  assert.equal(file?.alt?.length, 255);
+  assert.equal(file?.alt, 'a'.repeat(255));
+});
+
+test('S2.4: buildMediaFiles passes id for rows already synced to Shopify (updates in place, no churn)', () => {
+  const [file] = buildMediaFiles([{ src: 'https://cdn.shopify.com/p/a.jpg', alt: 'main', shopifyMediaId: 'gid://shopify/MediaImage/123', syncStatus: 'synced' }]);
+  assert.equal(file?.id, 'gid://shopify/MediaImage/123');
+  assert.equal('mediaContentType' in (file ?? {}), false);
+  assert.equal('originalSource' in (file ?? {}), false, 'id and originalSource are mutually exclusive in FileSetInput');
+});
+
+test('S2.4: buildMediaFiles reuses the stored gid for pending rows with a gid (never re-uploads bytes)', () => {
+  const [file] = buildMediaFiles([{ src: 'https://cdn.shopify.com/p/a.jpg', alt: 'main', shopifyMediaId: 'gid://shopify/MediaImage/456', syncStatus: 'pending' }]);
+  assert.equal(file?.id, 'gid://shopify/MediaImage/456', 'a pending row with an existing Shopify file attaches by id');
+  assert.equal('originalSource' in (file ?? {}), false, 'originalSource accepts URLs only — a gid is never a valid file URL');
+});
+
+test('S2.4: buildMediaFiles omits id for brand-new rows without a shopify media id', () => {
+  const [file] = buildMediaFiles([{ src: 'https://cdn.shopify.com/p/a.jpg', alt: 'main' }]);
+  assert.equal('id' in (file ?? {}), false);
+  assert.equal(file?.originalSource, 'https://cdn.shopify.com/p/a.jpg');
+});
+
+test('S2.4: buildProductSetInput includes files when media rows exist', () => {
+  const files = buildMediaFiles(mediaRowFixtures);
+  const input = buildProductSetInput(basicProduct, 100, null, [], files);
+  assert.ok(Array.isArray(input.files));
+  assert.equal((input.files as Array<{ originalSource: string }>)[0]?.originalSource, 'https://cdn.shopify.com/p/a.jpg');
+  assert.equal((input.files as Array<{ id: string }>)[1]?.id, 'gid://shopify/MediaImage/11');
+});
+
+test('S2.12 P8: buildProductSetInput always sends files — an empty list clears ALL remote media', () => {
+  const input = buildProductSetInput(basicProduct, 100, null);
+  assert.ok(Array.isArray(input.files));
+  assert.deepEqual(input.files, []);
+});
+
+test('S2.4: buildSeoInput falls back to name / first 160 chars of description', () => {
+  const seo = buildSeoInput({ name: 'Silver Bangle', description: 'Handmade '.repeat(40) });
+  assert.equal(seo.title, 'Silver Bangle');
+  assert.equal(seo.description, 'Handmade '.repeat(40).slice(0, 160));
+});
+
+test('S2.4: buildSeoInput honors explicit seo fields and hard limits (70/320)', () => {
+  const seo = buildSeoInput({ name: 'x', seo_title: 't'.repeat(120), seo_description: 'd'.repeat(500) });
+  assert.equal(seo.title, 't'.repeat(70));
+  assert.equal(seo.description, 'd'.repeat(320));
+});
+
+test('S2.4: buildProductSetInput emits seo fallback when no explicit seo passed', () => {
+  const input = buildProductSetInput({ ...basicProduct, description: 'A bangle' }, 100, null);
+  assert.deepEqual(input.seo, { title: 'Silver Bangle', description: 'A bangle' });
+});
+
+// ---------------------------------------------------------------------------
+// S2.12 untracked-variant inventory idempotency (defect: every sync churned
+// inventory + wrote a product_set log because Shopify reports 0 for untracked)
+// ---------------------------------------------------------------------------
+test('S2.12: product query fetches inventoryItem.tracked for untracked-variant detection', () => {
+  assert.match(productQuery, /inventoryItem\s*\{\s*id\s+tracked\s*\}/);
+});
+
+test('S2.12: isInventoryInSync returns true when the variant is missing from Shopify', () => {
+  assert.equal(isInventoryInSync(undefined, 10), true);
+  assert.equal(isInventoryInSync(null, 10), true);
+});
+
+test('S2.12: isInventoryInSync treats untracked variants as in sync at any quantity', () => {
+  const untracked = { inventoryTracked: false, inventoryQuantity: 0 } as Parameters<typeof isInventoryInSync>[0];
+  assert.equal(isInventoryInSync(untracked, 10), true);
+  assert.equal(isInventoryInSync(untracked, 0), true);
+});
+
+test('S2.12: isInventoryInSync compares quantity only for tracked variants', () => {
+  const tracked = { inventoryTracked: true, inventoryQuantity: 5 } as Parameters<typeof isInventoryInSync>[0];
+  assert.equal(isInventoryInSync(tracked, 5), true);
+  assert.equal(isInventoryInSync(tracked, 7), false);
+  const nullQty = { inventoryTracked: true, inventoryQuantity: null } as Parameters<typeof isInventoryInSync>[0];
+  assert.equal(isInventoryInSync(nullQty, 7), false, 'a tracked variant with unknown quantity still needs a push');
+});
+
+test('S2.12: buildSkuMap carries inventoryTracked from the inventory item', () => {
+  const products = [
+    {
+      id: 'gid://shopify/Product/2',
+      title: 'Untracked Ring',
+      status: 'ACTIVE',
+      descriptionHtml: null,
+      vendor: 'Opal Line',
+      productType: 'Rings',
+      handle: 'untracked-ring',
+      tags: [],
+      seo: null,
+      media: { edges: [] },
+      collections: { edges: [] },
+      variants: { edges: [{ node: { id: 'gid://shopify/ProductVariant/2', sku: 'UR-001', price: '50.00', barcode: null, compareAtPrice: null, grams: null, inventoryQuantity: 0, inventoryItem: { id: 'gid://shopify/InventoryItem/2', tracked: false }, metafields: { edges: [] } } }] },
+    },
+  ];
+  const skuMap = buildSkuMap(products as Parameters<typeof buildSkuMap>[0]);
+  const match = skuMap.get('ur-001');
+  assert.ok(match);
+  assert.equal(match.inventoryTracked, false);
+  assert.equal(match.inventoryQuantity, 0);
+});
+
+// ---------------------------------------------------------------------------
+// S2.12 stale remote media id self-heal helpers
+// ---------------------------------------------------------------------------
+test('S2.12: mediaIdKey extracts the trailing numeric from gid or plain ids', () => {
+  assert.equal(mediaIdKey('gid://shopify/MediaImage/123456789'), '123456789');
+  assert.equal(mediaIdKey('123456789'), '123456789');
+  assert.equal(mediaIdKey(null), null);
+  assert.equal(mediaIdKey(undefined), null);
+});
+
+test('S2.12: parseStaleMediaIds matches the Shopify missing-media error (single/multiple)', () => {
+  assert.deepEqual(parseStaleMediaIds('Media ids [32942490288197] do not exist'), ['32942490288197']);
+  assert.deepEqual(parseStaleMediaIds('Media ids [1, 2] do not exist'), ['1', '2']);
+  assert.deepEqual(parseStaleMediaIds('Media id [7] does not exist'), ['7']);
+  assert.deepEqual(parseStaleMediaIds('some other error'), []);
+});
+
+test('S2.12: buildRecoveryFiles recreates stale rows from source and keeps healthy ids', () => {
+  const rows = [
+    { src: 'https://cdn.shopify.com/p/a.jpg', alt: 'a', shopify_media_id: 'gid://shopify/MediaImage/111', sync_status: 'synced' },
+    { src: 'https://cdn.shopify.com/p/b.jpg', alt: 'b', shopify_media_id: 'gid://shopify/MediaImage/99999999999999', sync_status: 'synced' },
+    { src: 'https://cdn.shopify.com/p/c.jpg', alt: 'c', shopify_media_id: 'gid://shopify/MediaImage/333', sync_status: 'synced' },
+  ];
+  const files = buildRecoveryFiles(rows, ['99999999999999']);
+  assert.equal(files[0]?.id, 'gid://shopify/MediaImage/111', 'healthy row keeps its id for in-place update');
+  assert.equal(files[1]?.originalSource, 'https://cdn.shopify.com/p/b.jpg', 'stale row is recreated from stored src');
+  assert.equal('id' in (files[1] ?? {}), false, 'id and originalSource are never combined');
+  assert.equal(files[2]?.id, 'gid://shopify/MediaImage/333');
+});
+
+test('S2.12: buildRecoveryFiles keeps the gid path for pending rows and recreates stale pending rows from the src', () => {
+  const rows = [
+    { src: 'https://cdn.shopify.com/p/x.jpg', alt: 'x', shopify_media_id: 'gid://shopify/MediaImage/555', sync_status: 'pending' },
+    { src: 'https://cdn.shopify.com/p/y.jpg', alt: 'y', shopify_media_id: 'gid://shopify/MediaImage/666', sync_status: 'pending' },
+  ];
+  const files = buildRecoveryFiles(rows, ['666']);
+  assert.equal(files[0]?.id, 'gid://shopify/MediaImage/555', 'healthy pending row attaches its existing Shopify file by id');
+  assert.equal(files[1]?.originalSource, 'https://cdn.shopify.com/p/y.jpg', 'stale pending gid falls back to the stored src');
+});
+
+// ---------------------------------------------------------------------------
+// S2.12 no-op fast-path metafield comparison
+// ---------------------------------------------------------------------------
+test('S2.12: metafieldsInSync matches by exact string for text metafields', () => {
+  const desired = [
+    { type: 'single_line_text_field', key: 'purity', value: '92.5' },
+    { type: 'single_line_text_field', key: 'making_charge_note', value: 'Making charge included' },
+  ];
+  const existing = new Map([
+    ['purity', '92.5'],
+    ['making_charge_note', 'Making charge included'],
+  ]);
+  assert.equal(metafieldsInSync(desired, existing), true);
+});
+
+test('S2.12: metafieldsInSync tolerates Shopify decimal normalization on number_decimal', () => {
+  const desired = [
+    { type: 'number_decimal', key: 'gross_weight', value: '20' },
+    { type: 'number_decimal', key: 'net_weight', value: '18' },
+  ];
+  assert.equal(metafieldsInSync(desired, new Map([['gross_weight', '20.0'], ['net_weight', '18.0']])), true, '"20" vs "20.0" is numerically equal');
+  assert.equal(metafieldsInSync(desired, new Map([['gross_weight', '20.5'], ['net_weight', '18.0']])), false, 'a genuine numeric difference still needs a push');
+});
+
+test('S2.12: metafieldsInSync misses when a required metafield is absent on Shopify', () => {
+  const desired = [{ type: 'number_decimal', key: 'stone_weight', value: '0' }];
+  assert.equal(metafieldsInSync(desired, new Map()), false, 'missing key means out of sync');
+});
+
+test('S2.12: metafieldsInSync treats null/undefined desired values as never in sync so nothing is skipped', () => {
+  const desired = [{ type: 'single_line_text_field', key: 'hallmark', value: null }];
+  assert.equal(metafieldsInSync(desired, new Map()), false);
 });

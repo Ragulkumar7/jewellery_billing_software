@@ -1,7 +1,7 @@
 import { Router, type Router as RouterType } from "express";
 import { z } from "zod";
 import { pool } from "../db/pool.js";
-import { authenticate, requirePermission, type AuthenticatedRequest } from "../middleware/authorization.js";
+import { authenticate, requireScope, type AuthenticatedRequest } from "../middleware/authorization.js";
 
 export const settingsRouter: RouterType = Router();
 
@@ -9,7 +9,7 @@ const settingValueSchema = z.object({
   value: z.unknown(),
 });
 
-settingsRouter.get("/api/settings", authenticate, requirePermission("system.settings.view"), async (_req, res, next) => {
+settingsRouter.get("/api/settings", authenticate, requireScope("system.settings.view"), async (_req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const { rows } = await pool.query(
@@ -19,7 +19,7 @@ settingsRouter.get("/api/settings", authenticate, requirePermission("system.sett
   } catch (error) { next(error); }
 });
 
-settingsRouter.put("/api/settings", authenticate, requirePermission("system.settings.edit"), async (req: AuthenticatedRequest, res, next) => {
+settingsRouter.put("/api/settings", authenticate, requireScope("system.settings.edit"), async (req: AuthenticatedRequest, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   const parsed = z.record(z.string(), settingValueSchema).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid settings payload", issues: parsed.error.issues });

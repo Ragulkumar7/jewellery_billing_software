@@ -83,6 +83,16 @@ PUBLIC_API_URL=https://billing.opalline.in pnpm --filter admin-api register-webh
 
 See `docs/shopify-webhooks.md` for the full topic list and manual registration.
 
+### Product media — Shopify-hosted uploads
+
+Product images are uploaded directly to the Shopify store via the Admin API
+(`stagedUploadsCreate` → `fileCreate` — Shopify hosts the file; no external
+bucket is used). The stored CDN URL is used by the storefront, and product sync
+associates media by Shopify MediaImage id. Rows that are not yet confirmed
+(`sync_status='pending'`) are pushed to Shopify reusing the uploaded file id;
+`sync_status` is flipped to `synced` after the product is set. Delete removes
+the ERP row only — Shopify media is superseded on the next product set.
+
 ### Plan limitations
 
 On store plans that do not approve the Shopify `Customer` object (PII), the

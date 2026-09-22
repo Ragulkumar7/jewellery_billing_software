@@ -11,6 +11,7 @@ export type StockMovementFilters = {
   movementType?: string | null;
   startDate?: string | null;
   endDate?: string | null;
+  createdBy?: string | null;
   limit?: number | null;
   offset?: number | null;
 };
@@ -18,14 +19,26 @@ export type StockMovementFilters = {
 export const DEFAULT_LIMIT = 100;
 export const MAX_LIMIT = 200;
 
-export function normalizeLimit(limit: number | undefined): number {
-  if (limit === undefined || !Number.isFinite(limit)) return DEFAULT_LIMIT;
+export function normalizeLimit(limit: number | null | undefined): number {
+  if (limit == null || !Number.isFinite(limit)) return DEFAULT_LIMIT;
   return Math.min(MAX_LIMIT, Math.max(1, Math.trunc(limit)));
 }
 
-export function normalizeOffset(offset: number | undefined): number {
-  if (offset === undefined || !Number.isFinite(offset)) return 0;
+export function normalizeOffset(offset: number | null | undefined): number {
+  if (offset == null || !Number.isFinite(offset)) return 0;
   return Math.max(0, Math.trunc(offset));
+}
+
+export type MovementBucket = "purchased" | "sold" | "returned" | "salesReturned" | "adjusted";
+
+export function classifyMovementBucket(movementType: string): MovementBucket {
+  switch (movementType) {
+    case "Purchase Receipt": return "purchased";
+    case "Sale": return "sold";
+    case "Purchase Return": return "returned";
+    case "Sales Return": return "salesReturned";
+    default: return "adjusted";
+  }
 }
 
 export async function listStockMovements(client: Queryable, filters: StockMovementFilters) {
@@ -46,6 +59,10 @@ export async function listStockMovements(client: Queryable, filters: StockMoveme
   if (filters.endDate) {
     params.push(filters.endDate);
     conditions.push(`sm.created_at::date <= $${params.length}`);
+  }
+  if (filters.createdBy) {
+    params.push(filters.createdBy);
+    conditions.push(`sm.created_by = $${params.length}`);
   }
 
   const where = conditions.length ? `where ${conditions.join(" and ")}` : "";
