@@ -139,6 +139,8 @@ type LogInput = {
   shopifyVariantId?: string | null;
   shopifyInventoryItemId?: string | null;
   attempts?: number;
+  startedAt?: string | null;
+  completedAt?: string | null;
 };
 
 async function fetchAllPages<T>(fetchPage: (cursor: string | null) => Promise<EdgeResult<T>>): Promise<T[]> {
@@ -371,8 +373,8 @@ export function metafieldsInSync(desired: ReadonlyArray<Record<string, unknown>>
 async function insertLog(input: LogInput) {
   if (!pool) return;
   await pool.query(
-    `insert into sync_logs (sync_type, entity_id, entity_name, shopify_id, status, error_message, attempts, synced_at, direction, operation, shopify_product_id, shopify_variant_id, shopify_inventory_item_id)
-     values ($1,$2,$3,$4,$5,$6,$7,now(),$8,$9,$10,$11,$12)`,
+    `insert into sync_logs (sync_type, entity_id, entity_name, shopify_id, status, error_message, attempts, synced_at, direction, operation, shopify_product_id, shopify_variant_id, shopify_inventory_item_id, started_at, completed_at)
+     values ($1,$2,$3,$4,$5,$6,$7,now(),$8,$9,$10,$11,$12,$13,$14)`,
     [
       input.type,
       input.entityId ?? null,
@@ -386,6 +388,8 @@ async function insertLog(input: LogInput) {
       input.shopifyProductId ?? null,
       input.shopifyVariantId ?? null,
       input.shopifyInventoryItemId ?? null,
+      input.startedAt ?? null,
+      input.completedAt ?? null,
     ],
   );
 }
@@ -508,7 +512,7 @@ async function getShopifyCollectionIds(db: { query: (text: string, params?: unkn
   return rows.map((row) => row.shopify_collection_id as string);
 }
 
-async function pushLocalProduct(client: ReturnType<typeof createShopifyClient>, product: PriceComponents & Record<string, any>, context: { skuMap?: Map<string, SkuMatch>; silverRate?: number } = {}) {
+async function pushLocalProduct(client: ReturnType<typeof createShopifyClient>, product: PriceComponents & Record<string, any>, context: { skuMap?: Map<string, SkuMatch>; silverRate?: number; locationId?: string | null; collectionIds?: Map<string, string[]> } = {}) {
   if (!pool) throw new ShopifyApiError('DATABASE_URL is not configured');
   const sku = String(product.sku ?? '').trim();
   if (!sku) throw new ShopifyApiError(`Cannot sync ${product.name}: SKU is required`);
@@ -523,10 +527,10 @@ async function pushLocalProduct(client: ReturnType<typeof createShopifyClient>, 
   let variantId = (product.shopify_variant_id as string | null) || existing?.variantId || null;
   let inventoryItemId = (product.shopify_inventory_item_id as string | null) || existing?.inventoryItemId || null;
 
-  const locationId = await resolveShopifyLocation(client);
+  const locationId = context.locationId !== undefined ? context.locationId : await resolveShopifyLocation(client);
   const targetStatus = product.status === 'Active' ? 'ACTIVE' : 'DRAFT';
   const targetQty = Math.max(Number(product.stock_qty || 0), 0);
-  const shopifyCollectionIds = await getShopifyCollectionIds(pool, String(product.id));
+  const shopifyCollectionIds = context.collectionIds?.get(String(product.id)) ?? (await getShopifyCollectionIds(pool, String(product.id)));
   const erpHandle = String(product.handle ?? '').trim();
   const erpTags = normalizeTags(product.tags);
   const erpDescriptionHtml = buildDescriptionHtml(product);
@@ -737,6 +741,7 @@ async function pushLocalProduct(client: ReturnType<typeof createShopifyClient>, 
 
 export async function syncProducts(client: ReturnType<typeof createShopifyClient>, productSkus?: string[]) {
   if (!pool) throw new ShopifyApiError('DATABASE_URL is not configured');
+  const runStartedAt = new Date().toISOString();
   const silverRate = await getSilverRate();
   const shopifyProducts = await fetchAllShopifyProducts(client);
   const skuMap = buildSkuMap(shopifyProducts);
@@ -748,17 +753,27 @@ export async function syncProducts(client: ReturnType<typeof createShopifyClient
   // authoritative fields (name, price, stock) are NOT overwritten.
   for (const shopifyProduct of shopifyProducts) {
     const status = shopifyProduct.status === 'ACTIVE' ? 'Active' : shopifyProduct.status === 'ARCHIVED' ? 'Inactive' : 'Draft';
-    for (const variantEdge of shopifyProduct.variants.edges) {
-      const variant = variantEdge.node;
+    const productVariants = shopifyProduct.variants.edges.map((edge) => edge.node);
+    const variantIds = productVariants.filter((variant) => variant.sku?.trim()).map((variant) => variant.id);
+    if (!variantIds.length) continue;
+    // Batch the per-variant linkage lookup into ONE query per Shopify product
+    // (linked by product id or any of its variant ids) instead of one per
+    // variant. Rows are sorted with the same canonical-first comparator, so
+    // filtering them per variant preserves the original ordering exactly.
+    const linkedRows = (await pool.query(
+      `select id, sku, shopify_product_id, shopify_variant_id from products
+        where shopify_product_id = $1 or shopify_variant_id = any($2::text[])
+        order by case when sku like 'SHOPIFY-%' then 1 else 0 end, created_at`,
+      [shopifyProduct.id, variantIds],
+    )).rows as Array<{ id: string; sku: string; shopify_product_id: string | null; shopify_variant_id: string | null }>;
+
+    const unlinked: { variant: (typeof productVariants)[number]; sku: string }[] = [];
+    for (const variant of productVariants) {
       if (!variant.sku?.trim()) continue;
       const sku = variant.sku.trim();
-      const linked = await pool.query(
-        `select id, sku from products where shopify_product_id = $1 or shopify_variant_id = $2
-         order by case when sku like 'SHOPIFY-%' then 1 else 0 end, created_at`,
-        [shopifyProduct.id, variant.id],
-      );
-      if (linked.rows.length) {
-        const canonical = linked.rows[0];
+      const linked = linkedRows.filter((row) => row.shopify_product_id === shopifyProduct.id || row.shopify_variant_id === variant.id);
+      const canonical = linked[0];
+      if (canonical) {
         await pool.query(
           `update products set shopify_product_id = $1, shopify_variant_id = $2,
              shopify_inventory_item_id = coalesce(shopify_inventory_item_id, $3),
@@ -766,49 +781,79 @@ export async function syncProducts(client: ReturnType<typeof createShopifyClient
            where id = $4`,
           [shopifyProduct.id, variant.id, variant.inventoryItem?.id ?? null, canonical.id],
         );
-        for (const duplicate of linked.rows.slice(1)) {
+        for (const duplicate of linked.slice(1)) {
           await pool.query("update products set status = 'Inactive', shopify_sync_status = 'Synced', shopify_last_sync = now() where id = $1", [duplicate.id]);
         }
         updated += 1;
         continue;
       }
-      const bySku = await pool.query('select id from products where lower(sku) = lower($1) limit 1', [sku]);
-      if (bySku.rows[0]) {
-        await pool.query(
-          `update products set shopify_product_id = $1, shopify_variant_id = $2,
-             shopify_inventory_item_id = coalesce(shopify_inventory_item_id, $3),
+      unlinked.push({ variant, sku });
+    }
+
+    if (unlinked.length) {
+      // Batch the per-variant SKU fallback lookup into ONE query for all of the
+      // product's unmatched variants (sku is unique, so first row per lower(sku)
+      // preserves the original limit-1 semantics).
+      const bySkuRows = (await pool.query('select id, lower(sku) as lsku from products where lower(sku) = any($1::text[])', [unlinked.map((u) => u.sku.toLowerCase())])).rows as Array<{ id: string; lsku: string }>;
+      const bySkuId = new Map<string, string>();
+      for (const row of bySkuRows) if (!bySkuId.has(row.lsku)) bySkuId.set(row.lsku, row.id);
+      for (const { variant, sku } of unlinked) {
+        const targetId = bySkuId.get(sku.toLowerCase());
+        if (targetId) {
+          await pool.query(
+            `update products set shopify_product_id = $1, shopify_variant_id = $2,
+               shopify_inventory_item_id = coalesce(shopify_inventory_item_id, $3),
+               shopify_sync_status = 'Synced', shopify_last_sync = now()
+             where id = $4`,
+            [shopifyProduct.id, variant.id, variant.inventoryItem?.id ?? null, targetId],
+          );
+          updated += 1;
+          continue;
+        }
+        const result = await pool.query(
+          `insert into products (sku, name, category, status, stock_qty, shopify_product_id, shopify_variant_id, shopify_inventory_item_id, shopify_sync_status, shopify_last_sync)
+           values ($1, $2, 'Silver', $3, 0, $4, $5, $6, 'Synced', now())
+           on conflict (sku) do update set shopify_product_id = coalesce(products.shopify_product_id, excluded.shopify_product_id),
+             shopify_variant_id = coalesce(products.shopify_variant_id, excluded.shopify_variant_id),
+             shopify_inventory_item_id = coalesce(products.shopify_inventory_item_id, excluded.shopify_inventory_item_id),
              shopify_sync_status = 'Synced', shopify_last_sync = now()
-           where id = $4`,
-          [shopifyProduct.id, variant.id, variant.inventoryItem?.id ?? null, bySku.rows[0].id],
+           returning (xmax = 0) as inserted`,
+          [sku, shopifyProduct.title, status, shopifyProduct.id, variant.id, variant.inventoryItem?.id ?? null],
         );
-        updated += 1;
-        continue;
+        if (result.rows[0]?.inserted) imported += 1;
+        else updated += 1;
       }
-      const result = await pool.query(
-        `insert into products (sku, name, category, status, stock_qty, shopify_product_id, shopify_variant_id, shopify_inventory_item_id, shopify_sync_status, shopify_last_sync)
-         values ($1, $2, 'Silver', $3, 0, $4, $5, $6, 'Synced', now())
-         on conflict (sku) do update set shopify_product_id = coalesce(products.shopify_product_id, excluded.shopify_product_id),
-           shopify_variant_id = coalesce(products.shopify_variant_id, excluded.shopify_variant_id),
-           shopify_inventory_item_id = coalesce(products.shopify_inventory_item_id, excluded.shopify_inventory_item_id),
-           shopify_sync_status = 'Synced', shopify_last_sync = now()
-         returning (xmax = 0) as inserted`,
-        [sku, shopifyProduct.title, status, shopifyProduct.id, variant.id, variant.inventoryItem?.id ?? null],
-      );
-      if (result.rows[0]?.inserted) imported += 1;
-      else updated += 1;
     }
   }
 
   // Price/inventory push pass (ERP -> Shopify).
   const local = await pool.query('select * from products where status = $1', ['Active']);
   const localProducts = productSkus?.length ? local.rows.filter((row) => productSkus.includes(row.sku)) : local.rows;
+  // Resolve the Shopify location once and batch every local product's collection
+  // ids into a single query instead of resolving them per product in the loop.
+  const locationId = await resolveShopifyLocation(client);
+  const collectionIdRows = localProducts.length
+    ? (await pool.query(
+        `select pci.product_id, c.shopify_collection_id
+           from product_collection_items pci
+           join product_collections c on c.id = pci.collection_id
+          where c.shopify_collection_id is not null and pci.product_id = any($1::uuid[])`,
+        [localProducts.map((row) => row.id)],
+      )).rows as Array<{ product_id: string; shopify_collection_id: string }>
+    : [];
+  const collectionIdsByProduct = new Map<string, string[]>();
+  for (const row of collectionIdRows) {
+    const ids = collectionIdsByProduct.get(row.product_id) ?? [];
+    ids.push(row.shopify_collection_id);
+    collectionIdsByProduct.set(row.product_id, ids);
+  }
   let pushed = 0;
   let priceUpdated = 0;
   let inventoryUpdated = 0;
   const failures: { name: string; message: string }[] = [];
   for (const product of localProducts) {
     try {
-      const outcome = await pushLocalProduct(client, product, { skuMap, silverRate });
+      const outcome = await pushLocalProduct(client, product, { skuMap, silverRate, locationId, collectionIds: collectionIdsByProduct });
       pushed += 1;
       if (outcome.priceChanged) priceUpdated += 1;
       if (outcome.inventoryChanged) inventoryUpdated += 1;
@@ -818,12 +863,13 @@ export async function syncProducts(client: ReturnType<typeof createShopifyClient
       await insertLog({ type: 'Product', name: product.name, status: 'Failed', error: error instanceof Error ? error.message : 'Product sync failed', direction: 'export', operation: 'product_set', entityId: product.id });
     }
   }
-  await insertLog({ type: 'Product', name: 'Product reconciliation', status: 'Synced', direction: 'export', operation: 'reconcile_products' });
+  await insertLog({ type: 'Product', name: 'Product reconciliation', status: 'Synced', direction: 'export', operation: 'reconcile_products', startedAt: runStartedAt, completedAt: new Date().toISOString() });
   return { source: 'Shopify', shopifyRecords: shopifyProducts.length, imported, updated, matched: skuMap.size, pushed, priceUpdated, inventoryUpdated, failures, localRecords: localProducts.length };
 }
 
 async function syncInventory(client: ReturnType<typeof createShopifyClient>) {
   if (!pool) throw new ShopifyApiError('DATABASE_URL is not configured');
+  const runStartedAt = new Date().toISOString();
   const shopifyProducts = await fetchAllShopifyProducts(client);
   const skuMap = buildSkuMap(shopifyProducts);
   const locationData = await client.query<{ locations: { edges: { node: { id: string; name: string } }[] } }>(locationsQuery);
@@ -858,7 +904,7 @@ async function syncInventory(client: ReturnType<typeof createShopifyClient>) {
       }
     }
   }
-  await insertLog({ type: 'Inventory', name: 'Inventory reconciliation', status: 'Synced', direction: 'export', operation: 'reconcile_inventory' });
+  await insertLog({ type: 'Inventory', name: 'Inventory reconciliation', status: 'Synced', direction: 'export', operation: 'reconcile_inventory', startedAt: runStartedAt, completedAt: new Date().toISOString() });
   return { source: 'Shopify', selectedLocation: selectedLocation ?? null, locations, shopifyRecords: shopifyProducts.length, corrected, mismatches, mismatchCount: mismatches, records: records.slice(0, 200) };
 }
 
@@ -909,6 +955,7 @@ async function upsertShopifyCustomer(query: (text: string, values?: unknown[]) =
 
 async function syncCustomers(client: ReturnType<typeof createShopifyClient>) {
   if (!pool) throw new ShopifyApiError('DATABASE_URL is not configured');
+  const runStartedAt = new Date().toISOString();
   let customers: ShopifyCustomer[];
   try {
     customers = await fetchAllPages<ShopifyCustomer>((cursor) =>
@@ -918,7 +965,7 @@ async function syncCustomers(client: ReturnType<typeof createShopifyClient>) {
     if (!isCustomerPiiError(error)) throw error;
     const message = error instanceof Error ? error.message : String(error);
     await insertFlag({ direction: 'import', category: 'customer_pii_blocked', severity: 'Warning', remarks: `Customer sync blocked by store plan: ${message.slice(0, 300)}` });
-    await insertLog({ type: 'Customer', name: 'Customer reconciliation', status: 'Flagged', error: message.slice(0, 300), direction: 'import', operation: 'reconcile_customers_blocked' });
+    await insertLog({ type: 'Customer', name: 'Customer reconciliation', status: 'Flagged', error: message.slice(0, 300), direction: 'import', operation: 'reconcile_customers_blocked', startedAt: runStartedAt, completedAt: new Date().toISOString() });
     return { source: 'Shopify', shopifyRecords: 0, linked: 0, created: 0, blocked: true, reason: 'Customer PII is not approved on this store plan; only products, inventory and order (non-PII) syncs are available' };
   }
   let linked = 0;
@@ -935,7 +982,7 @@ async function syncCustomers(client: ReturnType<typeof createShopifyClient>) {
     if (outcome.linked) linked += 1;
     if (outcome.created) created += 1;
   }
-  await insertLog({ type: 'Customer', name: 'Customer reconciliation', status: 'Synced', direction: 'import', operation: 'reconcile_customers' });
+  await insertLog({ type: 'Customer', name: 'Customer reconciliation', status: 'Synced', direction: 'import', operation: 'reconcile_customers', startedAt: runStartedAt, completedAt: new Date().toISOString() });
   return { source: 'Shopify', shopifyRecords: customers.length, linked, created };
 }
 
@@ -993,10 +1040,20 @@ async function importShopifyOrderAsDraft(order: ImportableShopifyOrder) {
   const rate = await getSilverRate();
   const priced: { product: any; unitPrice: number; quantity: number; lineTotal: number }[] = [];
   const unmatched: string[] = [];
+  // One batched SKU lookup for the whole order instead of one query per line.
+  const skuToProduct = new Map<string, any>();
+  const lineSkus = order.lineItems.map((line) => String(line.sku ?? '').trim()).filter((sku) => sku);
+  if (lineSkus.length) {
+    const products = (await pool.query('select * from products where lower(sku) = any($1::text[])', [lineSkus.map((sku) => sku.toLowerCase())])).rows;
+    for (const product of products) {
+      const key = String(product.sku).toLowerCase();
+      if (!skuToProduct.has(key)) skuToProduct.set(key, product);
+    }
+  }
   for (const line of order.lineItems) {
     const sku = String(line.sku ?? '').trim();
     if (!sku) { unmatched.push('(no sku)'); continue; }
-    const product = (await pool.query('select * from products where lower(sku) = lower($1) limit 1', [sku])).rows[0];
+    const product = skuToProduct.get(sku.toLowerCase());
     if (!product || product.status !== 'Active') { unmatched.push(sku); continue; }
     const quantity = Math.max(1, Math.floor(Number(line.quantity) || 0));
     const unitPrice = calculateUnitPrice(product, rate);
@@ -1049,6 +1106,7 @@ async function importShopifyOrderAsDraft(order: ImportableShopifyOrder) {
 
 async function syncOrders(client: ReturnType<typeof createShopifyClient>) {
   if (!pool) throw new ShopifyApiError('DATABASE_URL is not configured');
+  const runStartedAt = new Date().toISOString();
   const { orders, customerAvailable } = await fetchAllShopifyOrders(client);
   let created = 0;
   let skipped = 0;
@@ -1063,7 +1121,7 @@ async function syncOrders(client: ReturnType<typeof createShopifyClient>) {
     if (outcome.created) created += 1;
     else skipped += 1;
   }
-  await insertLog({ type: 'Order', name: 'Order import', status: 'Synced', direction: 'import', operation: 'import_orders' });
+  await insertLog({ type: 'Order', name: 'Order import', status: 'Synced', direction: 'import', operation: 'import_orders', startedAt: runStartedAt, completedAt: new Date().toISOString() });
   return { source: 'Shopify', imported: orders.length, created, skipped, customerAvailable };
 }
 
@@ -1161,6 +1219,7 @@ async function reconcileProducts(client: ReturnType<typeof createShopifyClient>)
 
 async function syncCollections(client: ReturnType<typeof createShopifyClient>) {
   if (!pool) throw new ShopifyApiError('DATABASE_URL is not configured');
+  const runStartedAt = new Date().toISOString();
   const shopifyCollections = await fetchAllPages<ShopifyCollection>((cursor) =>
     client.query<ShopifyCollectionsResponse>(collectionsQuery, cursor ? { cursor } : undefined).then((data) => ({ pageInfo: data.collections.pageInfo, edges: data.collections.edges })),
   );
@@ -1200,7 +1259,7 @@ async function syncCollections(client: ReturnType<typeof createShopifyClient>) {
     }
   }
 
-  await insertLog({ type: 'Collection', name: 'Collection reconciliation', status: failures.length ? 'Flagged' : 'Synced', error: failures.length ? `${failures.length} collection(s) failed` : null, direction: 'export', operation: 'reconcile_collections' });
+  await insertLog({ type: 'Collection', name: 'Collection reconciliation', status: failures.length ? 'Flagged' : 'Synced', error: failures.length ? `${failures.length} collection(s) failed` : null, direction: 'export', operation: 'reconcile_collections', startedAt: runStartedAt, completedAt: new Date().toISOString() });
   return { source: 'Shopify', shopifyRecords: shopifyCollections.length, localCollections: local.rows.length, created, linked, skipped, failures };
 }
 

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 
 const catalogSource = readFileSync(join(import.meta.dirname, 'catalog.ts'), 'utf-8');
 const shopifySource = readFileSync(join(import.meta.dirname, 'shopify.ts'), 'utf-8');
+const returnsSource = readFileSync(join(import.meta.dirname, 'returns.ts'), 'utf-8');
 const migration023 = readFileSync(join(import.meta.dirname, '../../../../infra/postgres/migrations/023_shopify_product_media.sql'), 'utf-8');
 const migration024 = readFileSync(join(import.meta.dirname, '../../../../infra/postgres/migrations/024_make_product_media_position_deferrable.sql'), 'utf-8');
 const migration025 = readFileSync(join(import.meta.dirname, '../../../../infra/postgres/migrations/025_batch1_hardening.sql'), 'utf-8');
@@ -81,6 +82,16 @@ test('S1 guard: PUT normalizes tags via normalizeTags before persisting', () => 
 
 test('S1 guard: GET /api/products exposes compare_at_price as float', () => {
   assert.match(catalogSource, /p\.compare_at_price::float8 as compare_at_price/);
+});
+
+test('B8 guard: GET /api/products keeps an unbounded default but caps an explicit ?limit at 1000', () => {
+  const listBlock = catalogSource.slice(
+    catalogSource.indexOf('catalogRouter.get("/api/products"'),
+    catalogSource.indexOf('catalogRouter.post("/api/products"'),
+  );
+  assert.match(listBlock, /rawLimit === undefined \? null : Math\.min\(1000, Math\.max\(1, Number\(rawLimit\) \|\| 1000\)\)/);
+  assert.match(listBlock, /\$\{limit === null \? "" : "limit \$1"\}/);
+  assert.match(listBlock, /limit === null \? \[\] : \[limit\]/);
 });
 
 // ---------------------------------------------------------------------------
@@ -206,4 +217,15 @@ test('B1 guard: customer-less orders are skipped and flagged, not drafted', () =
 test('B1 guard: held_bills.customer_name default is dropped in migration 025', () => {
   assert.match(migration025, /ALTER TABLE held_bills ALTER COLUMN customer_name DROP DEFAULT/);
   assert.match(migration025, /ALTER TABLE held_bills ALTER COLUMN customer_name DROP NOT NULL/);
+});
+
+test('B8 guard: GET /api/sales/held-bills clamps ?limit at 500 with default 200', () => {
+  const heldBillsBlock = returnsSource.slice(
+    returnsSource.indexOf('get("/api/sales/held-bills"'),
+    returnsSource.indexOf('post("/api/sales/held-bills"'),
+  );
+  assert.match(heldBillsBlock, /Math\.min\(500, Math\.max\(1, Number\(req\.query\.limit \|\| 200\)\)\)/);
+  assert.match(heldBillsBlock, /params\.push\(limit\)/);
+  assert.match(heldBillsBlock, /limit \$\$\{params\.length\}/);
+  assert.match(heldBillsBlock, /hb\.status = \$\$\{params\.length - 1\}/);
 });

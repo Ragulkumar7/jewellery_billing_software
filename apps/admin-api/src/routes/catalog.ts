@@ -88,9 +88,14 @@ const collectionSchema = z.object({
 const productCollectionsSchema = z.object({
   collectionIds: z.array(z.string().uuid()).optional(),
 });
-catalogRouter.get("/api/products", authenticate, requireScope("inventory.product.view"), async (_req, res, next) => {
+catalogRouter.get("/api/products", authenticate, requireScope("inventory.product.view"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
+    // Optional limit: the frontend depends on the full active catalog for
+    // client-side search/sort, so the default stays unbounded, but a caller
+    // that passes ?limit gets a hard cap of 1000 (no unbounded batches).
+    const rawLimit = req.query.limit;
+    const limit = rawLimit === undefined ? null : Math.min(1000, Math.max(1, Number(rawLimit) || 1000));
     const { rows } = await pool.query(`
       select p.*,
         p.gross_weight::float8 as gross_weight,
@@ -106,7 +111,8 @@ catalogRouter.get("/api/products", authenticate, requireScope("inventory.product
       left join product_media pm on pm.product_id = p.id and pm.position = 0
       where p.status = 'Active'
       order by p.name
-    `);
+      ${limit === null ? "" : "limit $1"}
+    `, limit === null ? [] : [limit]);
     res.json({ success: true, data: rows });
   } catch (error) {
     next(error);

@@ -203,13 +203,15 @@ returnsRouter.get("/api/sales/held-bills", authenticate, requireScope("sales.hel
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const onlyHeld = req.query.status ? String(req.query.status) : "Held";
+    const limit = Math.min(500, Math.max(1, Number(req.query.limit || 200)));
     const params: unknown[] = [];
     const ownerFilter = scopeFilter(req, "sales.heldbill.view", "hb.created_by", params);
     params.push(onlyHeld);
+    params.push(limit);
     const { rows } = await pool.query(
       `select hb.*, hb.subtotal::float8 as subtotal, hb.discount::float8 as discount, hb.grand_total::float8 as grand_total,
         hb.amount_paid::float8 as amount_paid
-       from held_bills hb where ${ownerFilter ? `${ownerFilter} and ` : ""}hb.status = $${params.length} order by hb.created_at desc`,
+       from held_bills hb where ${ownerFilter ? `${ownerFilter} and ` : ""}hb.status = $${params.length - 1} order by hb.created_at desc limit $${params.length}`,
       params,
     );
     res.json({ success: true, data: rows });
