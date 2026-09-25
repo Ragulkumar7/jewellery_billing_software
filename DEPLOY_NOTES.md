@@ -118,3 +118,18 @@ This registers products/inventory topics against the Railway URL. See `docs/shop
 | Frontend loads but no data / network errors | `VITE_API_URL` unset or wrong | Set it to the exact Railway domain (https, no trailing slash), redeploy |
 | Login says invalid credentials | Cloud DB is empty | Add `BOOTSTRAP_ADMIN_EMAIL`/`PASSWORD` vars, redeploy, log in, remove vars |
 | CORS errors in browser console | API reachable but rejects origin | Set `CORS_ALLOWED_ORIGINS` on the API to the exact frontend origin(s) and redeploy |
+
+## Health checks, smoke and operations
+
+- **Liveness:** `GET /health` → always `200` while the process runs (used for restart detection).
+- **Readiness:** `GET /health/ready` → `200` when PostgreSQL is reachable, `503` otherwise.
+  Point the platform's health check at this endpoint if one is configured. Shopify/Razorpay
+  are intentionally NOT part of readiness — an optional external service outage must not take
+  the API out of rotation.
+- **Post-deploy smoke:** `SMOKE_BASE_URL=https://<railway-domain> pnpm --filter admin-api smoke`
+  verifies liveness, readiness, the 404 handler and the body-parser error path; exits non-zero on failure.
+- **Graceful shutdown:** SIGTERM/SIGINT drains in-flight requests, closes the DB pool, then exits;
+  repeated signals during the drain are ignored and a 15 s force-exit bounds the drain
+  (idempotent, see `apps/admin-api/src/shutdown.ts`).
+- **Runbook:** pre-deploy checklist, backup/restore/rollback and incident response live in
+  [`docs/operations-runbook.md`](docs/operations-runbook.md).

@@ -6,6 +6,7 @@ import { corsAllowlist, resolveAllowedOrigins } from "./middleware/cors.js";
 import { errorHandler } from "./middleware/error-handler.js";
 import { notFoundHandler } from "./middleware/not-found.js";
 import { requestContext } from "./middleware/request-context.js";
+import { requestLog } from "./middleware/request-log.js";
 import { routes } from "./routes/index.js";
 
 export const app: Express = express();
@@ -20,6 +21,10 @@ if (env.NODE_ENV === "production") {
 
 app.use(helmet());
 app.use(requestContext);
+// One structured access-log line per request (method/path/status/duration +
+// correlation id, nothing else). Placed after request-context so the id is set,
+// and before the body parsers so it also covers malformed-body 400s.
+app.use(requestLog);
 
 // Origin allowlist. Production origins come from CORS_ALLOWED_ORIGINS
 // (comma-separated); local development defaults to the Vite localhost origins.

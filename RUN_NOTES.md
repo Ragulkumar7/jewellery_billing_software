@@ -69,6 +69,13 @@ DEV_AUTH_BYPASS=true          # dev-only: auto-authenticated API access
 - **Login:** `DEV_AUTH_BYPASS=true` is set, so the API auto-authenticates in dev — no login screen friction. Real bootstrap credentials are in `apps/admin-api/.env` (`BOOTSTRAP_*`), used only when the DB has zero users.
 - **Shopify:** Credentials are already in `.env`. Status/sync endpoints live under `/api/shopify/*`.
 - **Ports:** API = `4000`, Web = `5173`. Change `PORT` in `.env`; Vite port via `--port` flag.
+- **Health endpoints:** `GET /health` (liveness — always 200 while the process runs) and
+  `GET /health/ready` (readiness — 200 when PostgreSQL is reachable, `503` otherwise;
+  Shopify/Razorpay are intentionally not probed). Test: `http://localhost:4000/health` →
+  `{"success":true,"data":{"status":"ok"}}`.
+- **Smoke check:** with the API running, `SMOKE_BASE_URL=http://localhost:4000 pnpm --filter admin-api smoke`
+  verifies liveness, readiness, the 404 handler and the body-parser error path against the live server
+  (exits non-zero on any failure). Full ops lifecycle procedures: `docs/operations-runbook.md`.
 - **If the API crashes on startup**, it's almost always: PostgreSQL not running (start it) or a bad `DATABASE_URL`.
 - **If the frontend shows API errors**, make sure the API terminal is still running — Vite and Express are separate processes.
 

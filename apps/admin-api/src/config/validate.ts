@@ -26,6 +26,7 @@ export type StartupEnv = {
   RAZORPAY_KEY_ID?: string;
   RAZORPAY_KEY_SECRET?: string;
   RAZORPAY_WEBHOOK_SECRET?: string;
+  PUBLIC_API_URL?: string;
 };
 
 export type ValidationResult = {
@@ -47,6 +48,10 @@ export function validateProductionConfig(env: StartupEnv): ValidationResult {
   }
   if (!env.DATABASE_URL) {
     missing.push("DATABASE_URL");
+  } else if (!/^postgres(ql)?:\/\//i.test(env.DATABASE_URL)) {
+    // A runtime pointed at the wrong engine (e.g. mysql:// or a bare host) will
+    // fail at the first query with a confusing error after boot. Catch it here.
+    missing.push("DATABASE_URL (must be a postgres:// or postgresql:// connection string)");
   }
   if (!env.CORS_ALLOWED_ORIGINS) {
     // The billing-web frontend is hosted separately from the API, so an empty
@@ -73,6 +78,12 @@ export function validateProductionConfig(env: StartupEnv): ValidationResult {
     warnings.push("RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET (only one is set — Razorpay payments are disabled until both are present)");
   } else if (razorpayKeys === 2 && !env.RAZORPAY_WEBHOOK_SECRET) {
     warnings.push("RAZORPAY_WEBHOOK_SECRET (missing — Razorpay webhook reconciliation will be rejected; payment capture via the checkout verification endpoint still works)");
+  }
+  if (env.PUBLIC_API_URL && !/^https:\/\//i.test(env.PUBLIC_API_URL)) {
+    // PUBLIC_API_URL is only consumed by the standalone webhook-registration
+    // script, but a wrong value surfaces on deploy as silently unregistered
+    // topics — warn at startup rather than discovering it later.
+    warnings.push("PUBLIC_API_URL (must be a public https:// URL for Shopify webhook registration — non-TLS or localhost URLs will be rejected by Shopify)");
   }
 
   return { ok: missing.length === 0, missing, warnings };

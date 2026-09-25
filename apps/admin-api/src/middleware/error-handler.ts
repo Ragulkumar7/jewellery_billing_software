@@ -49,6 +49,12 @@ export function errorHandler(err: Error, req: Request, res: Response, _next: Nex
   // ---- Deliberate business errors ------------------------------------------
   if (isHttpError(err)) {
     if (res.headersSent) return;
+    // 5xx HttpErrors (e.g. a 503 from Shopify being unreachable) are
+    // operational signals, not expected business outcomes — log them with the
+    // request id for correlation even though the message itself stays safe.
+    if (err.status >= 500) {
+      logger.error({ requestId, err }, "HttpError with 5xx status");
+    }
     const code = err.status === 404 ? "NOT_FOUND" : err.status >= 500 ? "INTERNAL_ERROR" : "BAD_REQUEST";
     res.status(err.status).json({ success: false, message: err.message, code });
     return;
