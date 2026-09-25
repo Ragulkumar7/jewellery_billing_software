@@ -4,6 +4,7 @@ import { Search, Download, Printer, Eye, TrendingUp, ShoppingBag, Wallet, Percen
 import { api } from '@/lib/api';
 import { inr } from '@/lib/currency';
 import { Badge, EmptyState, Panel, statusColor } from '@/components/ui';
+import { downloadCsv } from '@/lib/report-utils';
 
 type SalesReportResponse = {
   summary: {
@@ -53,6 +54,8 @@ type SalesRow = {
   invoice: SalesReportResponse['invoices'][0];
   items: { name: string; quantity: number; line_total: number }[];
 };
+
+type InvoiceItem = { id: string; name: string; sku: string; purity: string; gross_weight: number; net_weight: number; quantity: number; unit_price: number; line_total: number };
 
 export default function SalesReport({ permissions, onNavigate }: { permissions: string[]; onNavigate: (v: string) => void }) {
   const can = (perm: string) => permissions.includes('*') || permissions.includes(perm);
@@ -158,10 +161,18 @@ export default function SalesReport({ permissions, onNavigate }: { permissions: 
     return Object.entries(map).sort((a, b) => b[1].total - a[1].total);
   }, [reportData, filtered, view]);
 
-  const detailItems = useMemo(() => {
-    if (!selected) return [];
-    return [];
-  }, [selected]);
+  const [detailItems, setDetailItems] = useState<InvoiceItem[]>([]);
+
+  async function openInvoice(inv: SalesReportResponse['invoices'][0]) {
+    setSelected(inv);
+    setDetailItems([]);
+    try {
+      const detail = await api<{ invoice: SalesReportResponse['invoices'][0]; items: InvoiceItem[] }>(`/api/sales/invoices/${inv.id}`);
+      setDetailItems(detail.items ?? []);
+    } catch {
+      setDetailItems([]);
+    }
+  }
 
   if (loading) {
     return <div className="flex h-64 items-center justify-center text-slate-500">Loading sales report...</div>;
@@ -220,7 +231,7 @@ export default function SalesReport({ permissions, onNavigate }: { permissions: 
                 {['All', 'Internal', 'Shopify'].map((s) => <option key={s}>{s}</option>)}
               </select>
               <button onClick={load} className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"><Download size={14} /> Generate</button>
-              {can('reports.sales.export') && <button className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"><Download size={14} /> Export</button>}
+              {can('reports.sales.export') && <button onClick={() => downloadCsv('sales-report.csv', ['Invoice #', 'Date', 'Customer', 'Status', 'Payment', 'Method', 'Source', 'Subtotal', 'Discount', 'GST', 'Grand Total', 'Paid', 'Outstanding', 'Salesperson'], filtered.map((i) => [i.invoice_number, i.invoice_date, i.customer_name, i.status, i.payment_status, i.payment_method ?? '', i.source ?? '', i.subtotal, i.discount, i.gst_amount, i.grand_total, i.amount_paid, i.outstanding_balance, i.salesperson ?? ''] as (string | number)[]))} className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"><Download size={14} /> Export</button>}
             </div>
           </div>
           <div className="overflow-x-auto">
@@ -259,7 +270,7 @@ export default function SalesReport({ permissions, onNavigate }: { permissions: 
                     <td className="px-2 py-2 text-slate-500 truncate max-w-[80px]">{i.customer_name}</td>
                     <td className="px-2 py-2 font-bold">{inr(i.grand_total)}</td>
                     <td className="px-2 py-2"><Badge color={statusColor(i.payment_status)}>{i.payment_status}</Badge></td>
-                    <td className="px-2 py-2"><button onClick={() => setSelected(i)} className="grid h-5 w-5 place-items-center rounded bg-slate-100 text-slate-500 hover:bg-slate-200"><Eye size={10} /></button></td>
+                    <td className="px-2 py-2"><button onClick={() => openInvoice(i)} className="grid h-5 w-5 place-items-center rounded bg-slate-100 text-slate-500 hover:bg-slate-200"><Eye size={10} /></button></td>
                   </tr>
                 ))}
               </tbody>
@@ -272,7 +283,7 @@ export default function SalesReport({ permissions, onNavigate }: { permissions: 
   );
 }
 
-function InvoiceView({ invoice, items, onBack }: { invoice: SalesReportResponse['invoices'][0]; items: any[]; onBack: () => void }) {
+function InvoiceView({ invoice, items, onBack }: { invoice: SalesReportResponse['invoices'][0]; items: InvoiceItem[]; onBack: () => void }) {
   return (
     <div className="space-y-3">
       <div className="flex items-center gap-3">
@@ -280,8 +291,8 @@ function InvoiceView({ invoice, items, onBack }: { invoice: SalesReportResponse[
         <h2 className="text-base font-bold">{invoice.invoice_number}</h2>
         <Badge color={statusColor(invoice.status)}>{invoice.status}</Badge>
         <div className="ml-auto flex gap-2">
-          <button className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"><Printer size={14} /> Print</button>
-          <button className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"><Download size={14} /> Download</button>
+          <button onClick={() => window.print()} className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"><Printer size={14} /> Print</button>
+          <button onClick={() => downloadCsv(`${invoice.invoice_number}.csv`, ['Product', 'SKU', 'Purity', 'Gross Wt', 'Net Wt', 'Qty', 'Unit Price', 'Line Total'], items.map((it) => [it.name, it.sku, it.purity, it.gross_weight, it.net_weight, it.quantity, it.unit_price, it.line_total] as (string | number)[]))} className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"><Download size={14} /> Download</button>
         </div>
       </div>
       <div className="grid gap-3 xl:grid-cols-[1fr_280px]">

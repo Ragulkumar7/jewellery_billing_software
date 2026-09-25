@@ -4,6 +4,7 @@ import { TrendingUp, ShoppingBag, Users, Package, CreditCard, Gem, Percent, Down
 import { api } from '@/lib/api';
 import { inr } from '@/lib/currency';
 import { Panel, EmptyState, Badge } from '@/components/ui';
+import { downloadCsv } from '@/lib/report-utils';
 
 type AnalyticsResponse = {
   kpis: {
@@ -107,7 +108,18 @@ export default function SalesAnalytics({ permissions }: { permissions: string[] 
           {['All', 'Internal', 'Shopify'].map((s) => <option key={s}>{s}</option>)}
         </select>
         <button onClick={load} className="ml-auto flex h-8 items-center gap-1.5 rounded-md border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"><Download size={14} /> Generate</button>
-        <button className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"><Download size={14} /> Export</button>
+        <button onClick={() => downloadCsv('sales-analytics.csv', ['Label', 'Value'], [
+          ['Revenue', data.kpis.revenue],
+          ['Orders', data.kpis.orders],
+          ['Avg Order Value', data.kpis.aov],
+          ['Collected', data.kpis.collected],
+          ['Discount Rate %', data.kpis.discountRate],
+          ['Return Rate %', data.kpis.returnRate],
+          ['Returns Value', data.kpis.returnsValue],
+          ...data.trend.map((t) => [`Trend: ${t.bucket}`, `${t.orders} orders · ${t.revenue}`]),
+          ...data.topProducts.map((p) => [`Product: ${p.product}`, `${p.qty_sold} qty · ${p.revenue}`]),
+          ...data.topCustomers.map((c) => [`Customer: ${c.customer}`, `${c.orders} orders · ${c.revenue}`]),
+        ] as (string | number)[][])} className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"><Download size={14} /> Export</button>
       </div>
 
       {tab === 'dashboard' && (

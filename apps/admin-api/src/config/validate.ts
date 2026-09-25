@@ -23,6 +23,9 @@ export type StartupEnv = {
   SHOPIFY_STORE_DOMAIN?: string;
   SHOPIFY_ADMIN_ACCESS_TOKEN?: string;
   SHOPIFY_WEBHOOK_SECRET?: string;
+  RAZORPAY_KEY_ID?: string;
+  RAZORPAY_KEY_SECRET?: string;
+  RAZORPAY_WEBHOOK_SECRET?: string;
 };
 
 export type ValidationResult = {
@@ -64,6 +67,12 @@ export function validateProductionConfig(env: StartupEnv): ValidationResult {
     if (!env.SHOPIFY_WEBHOOK_SECRET) {
       warnings.push("SHOPIFY_WEBHOOK_SECRET (missing — Shopify webhook deliveries will be rejected)");
     }
+  }
+  const razorpayKeys = [env.RAZORPAY_KEY_ID, env.RAZORPAY_KEY_SECRET].filter(Boolean).length;
+  if (razorpayKeys === 1) {
+    warnings.push("RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET (only one is set — Razorpay payments are disabled until both are present)");
+  } else if (razorpayKeys === 2 && !env.RAZORPAY_WEBHOOK_SECRET) {
+    warnings.push("RAZORPAY_WEBHOOK_SECRET (missing — Razorpay webhook reconciliation will be rejected; payment capture via the checkout verification endpoint still works)");
   }
 
   return { ok: missing.length === 0, missing, warnings };

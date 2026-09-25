@@ -7,6 +7,7 @@ import { authenticate, requireScope, type AuthenticatedRequest } from '../middle
 import { HttpError } from '../middleware/http-error.js';
 import { calculateFinalPrice, calculateUnitPrice, getCurrentSilverRate, isSilverRateValid, type PriceComponents } from '../services/pricing.js';
 import { normalizeTags, slugifyHandle } from './catalog.js';
+import { computeTotals, round2 } from '../services/finance.js';
 
 const protectedRouter: RouterType = Router();
 const webhookRouter: RouterType = Router();
@@ -405,6 +406,7 @@ function shopifyConfig(): ShopifyConfig | null {
     accessToken: env.SHOPIFY_ADMIN_ACCESS_TOKEN,
     apiVersion: env.SHOPIFY_API_VERSION,
     ...(env.SHOPIFY_LOCATION_ID ? { locationId: env.SHOPIFY_LOCATION_ID } : {}),
+    ...(env.SHOPIFY_REQUEST_TIMEOUT_MS ? { timeoutMs: env.SHOPIFY_REQUEST_TIMEOUT_MS } : {}),
   };
 }
 
@@ -937,22 +939,9 @@ async function syncCustomers(client: ReturnType<typeof createShopifyClient>) {
   return { source: 'Shopify', shopifyRecords: customers.length, linked, created };
 }
 
-function round2(n: number): number {
-  return Math.round((n + Number.EPSILON) * 100) / 100;
-}
-
 function isCustomerPiiError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /not approved to access the Customer object|protected customer data/i.test(message);
-}
-
-async function getOrCreateWalkInCustomer(): Promise<string> {
-  if (!pool) throw new ShopifyApiError('DATABASE_URL is not configured');
-  const name = 'Online Sale';
-  const existing = (await pool.query('select id from customers where lower(name) = lower($1) and shopify_customer_id is null limit 1', [name])).rows[0];
-  if (existing) return existing.id;
-  const { rows } = await pool.query('insert into customers (name, mobile, email, status) values ($1, null, null, $2) returning id', [name, 'Active']);
-  return rows[0].id;
 }
 
 async function fetchAllShopifyOrders(client: ReturnType<typeof createShopifyClient>) {
@@ -969,28 +958,6 @@ async function fetchAllShopifyOrders(client: ReturnType<typeof createShopifyClie
     );
     return { orders: orders.map((order) => ({ ...order, customer: null })), customerAvailable: false };
   }
-}
-
-function computeTotals(lines: { unitPrice: number; quantity: number; gstRate: number }[], discount: number) {
-  const itemized = lines.map((l) => ({ ...l, lineTotal: round2(l.unitPrice * l.quantity) }));
-  const grossSubtotal = itemized.reduce((s, l) => s + l.lineTotal, 0);
-  const safeDiscount = round2(Math.min(Math.max(0, discount), grossSubtotal));
-  let subtotal = 0;
-  let gstAmount = 0;
-  const allocated = itemized.map((l) => {
-    const alloc = grossSubtotal ? round2(safeDiscount * l.lineTotal / grossSubtotal) : 0;
-    const taxable = round2(l.lineTotal - alloc);
-    const lineGst = round2(taxable * (l.gstRate / 100));
-    subtotal += taxable;
-    gstAmount += lineGst;
-    return { ...l, lineDiscount: alloc, lineGst };
-  });
-  subtotal = round2(subtotal);
-  gstAmount = round2(gstAmount);
-  const beforeRound = subtotal + gstAmount;
-  const grandTotal = Math.round(beforeRound);
-  const roundOff = round2(grandTotal - beforeRound);
-  return { lines: allocated, subtotal, discount: safeDiscount, gstAmount, roundOff, grandTotal };
 }
 
 // Create an ERP Draft sales order from a Shopify order. Line items are matched
@@ -1018,8 +985,10 @@ async function importShopifyOrderAsDraft(order: ImportableShopifyOrder) {
     });
     customerId = customerOutcome.target;
   } else {
-    customerId = await getOrCreateWalkInCustomer();
-    await insertLog({ type: 'Order', name: order.name, status: 'Synced', error: 'Customer details unavailable; used Online Sale customer', direction: 'import', operation: 'order_customer_fallback', shopifyId: order.id });
+    // A customer-less draft could never be converted (convert requires a real
+    // customer); never fabricate a walk-in customer either. Skip + flag.
+    await insertLog({ type: 'Order', name: order.name, status: 'Flagged', error: 'Customer details unavailable — draft not created; assign a customer and import this order manually', direction: 'import', operation: 'order_customer_unavailable', shopifyId: order.id });
+    return { created: false, reason: 'customer_unavailable' };
   }
   const rate = await getSilverRate();
   const priced: { product: any; unitPrice: number; quantity: number; lineTotal: number }[] = [];
@@ -1038,20 +1007,37 @@ async function importShopifyOrderAsDraft(order: ImportableShopifyOrder) {
     return { created: false, reason: 'no_matching_lines' };
   }
   const totals = computeTotals(priced.map((l) => ({ unitPrice: l.unitPrice, quantity: l.quantity, gstRate: l.product.gst_rate })), 0);
-  const orderResult = await pool.query(
-    `insert into sales_orders (customer_id, status, grand_total, subtotal, discount, gst_amount, round_off, silver_rate, notes, source, shopify_order_id, created_by)
-     values ($1, 'Draft', $2, $3, $4, $5, $6, $7, $8, 'Shopify', $9, null) returning *`,
-    [customerId, totals.grandTotal, totals.subtotal, totals.discount, totals.gstAmount, totals.roundOff, rate, `Imported from Shopify order ${order.name}`, order.id],
-  );
-  const salesOrder = orderResult.rows[0];
-  for (const line of priced) {
-    const p = line.product;
-    await pool.query(
-      `insert into sales_order_items (order_id, product_id, sku, name, purity, gross_weight, net_weight, stone_weight, silver_rate, making_charge, stone_charge, other_charge, gst_rate, quantity, unit_price, line_total)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
-      [salesOrder.id, p.id, p.sku, p.name, p.purity, p.gross_weight, p.net_weight, p.stone_weight, rate, p.making_charge, p.stone_charge, p.other_charge, p.gst_rate, line.quantity, line.unitPrice, line.lineTotal],
+
+  // The draft order and all its line items are created atomically — a failure
+  // inserting any item must roll the whole draft back, never leave a draft
+  // order with zero or partial line items.
+  const client = await pool.connect();
+  let salesOrder: { id: string; order_number: string } | null = null;
+  try {
+    await client.query('begin');
+    const orderResult = await client.query(
+      `insert into sales_orders (customer_id, status, grand_total, subtotal, discount, gst_amount, round_off, silver_rate, notes, source, shopify_order_id, created_by)
+       values ($1, 'Draft', $2, $3, $4, $5, $6, $7, $8, 'Shopify', $9, null) returning *`,
+      [customerId, totals.grandTotal, totals.subtotal, totals.discount, totals.gstAmount, totals.roundOff, rate, `Imported from Shopify order ${order.name}`, order.id],
     );
+    const created = orderResult.rows[0] as { id: string; order_number: string };
+    salesOrder = created;
+    for (const line of priced) {
+      const p = line.product;
+      await client.query(
+        `insert into sales_order_items (order_id, product_id, sku, name, purity, gross_weight, net_weight, stone_weight, silver_rate, making_charge, stone_charge, other_charge, gst_rate, quantity, unit_price, line_total)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+        [created.id, p.id, p.sku, p.name, p.purity, p.gross_weight, p.net_weight, p.stone_weight, rate, p.making_charge, p.stone_charge, p.other_charge, p.gst_rate, line.quantity, line.unitPrice, line.lineTotal],
+      );
+    }
+    await client.query('commit');
+  } catch (error) {
+    await client.query('rollback').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
   }
+  if (!salesOrder) throw new ShopifyApiError('Order draft insert returned no order row');
   if (unmatched.length) {
     await insertFlag({ direction: 'import', category: 'order_unmatched_items', severity: 'Warning', shopifyValue: unmatched.join(', '), remarks: `Shopify order ${order.name} had line items that did not match active ERP products by SKU.` });
     await insertLog({ type: 'Order', name: order.name, status: 'Flagged', error: `Draft created with ${priced.length} matched line(s); unmatched SKUs: ${unmatched.join(', ')}`, direction: 'import', operation: 'order_draft_partial', shopifyId: order.id });
@@ -1353,7 +1339,10 @@ async function handleInventoryWebhook(payload: Record<string, any>) {
 async function handleOrderWebhook(payload: Record<string, any>) {
   if (!pool) return;
   const orderId = payload.admin_graphql_api_id ?? (payload.id ? `gid://shopify/Order/${payload.id}` : null);
-  if (!orderId) return;
+  if (!orderId) {
+    await insertLog({ type: 'Order', name: String(payload.name ?? 'unknown'), status: 'Flagged', error: 'Order webhook without an id', direction: 'import', operation: 'order_unlinked', shopifyId: null });
+    return;
+  }
   const customer = payload.customer ?? null;
   const customerId = customer?.admin_graphql_api_id ?? (customer?.id ? `gid://shopify/Customer/${customer.id}` : null);
   await pool.query(`insert into shopify_orders (shopify_order_id, order_number, customer_name, customer_email, order_date, amount, currency, payment_status, fulfillment_status, sync_status, synced_at) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,'Imported',now()) on conflict (shopify_order_id) do update set customer_name = excluded.customer_name, customer_email = excluded.customer_email, amount = excluded.amount, payment_status = excluded.payment_status, fulfillment_status = excluded.fulfillment_status, sync_status = excluded.sync_status, synced_at = now()`, [orderId, String(payload.name ?? orderId), customer?.display_name ?? customer?.email ?? 'Shopify Customer', customer?.email ?? null, String(payload.created_at ?? new Date().toISOString()), Number(payload.total_price || 0), String(payload.currency ?? 'INR'), String(payload.financial_status ?? ''), String(payload.fulfillment_status ?? '')]);
@@ -1370,6 +1359,7 @@ async function handleOrderWebhook(payload: Record<string, any>) {
 
 async function handleWebhook(req: Request, res: Response, next: (error?: unknown) => void) {
   if (!verifyWebhook(req)) return res.status(401).json({ success: false, message: 'Invalid Shopify webhook signature' });
+  if (!pool) return next(new HttpError(503, 'DATABASE_URL is not configured'));
   try {
     const resource = typeof req.params.resource === 'string' ? req.params.resource : '';
     const event = typeof req.params.event === 'string' ? req.params.event : '';

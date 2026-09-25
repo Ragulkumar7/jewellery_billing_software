@@ -40,6 +40,7 @@ export async function authenticate(req: AuthenticatedRequest, res: Response, nex
        left join role_permissions rp on rp.role_id = ur.role_id
        left join permissions p on p.id = rp.permission_id
        where s.token_hash = $1 and s.revoked_at is null and s.expires_at > now()
+         and (u.account_expires_at is null or u.account_expires_at > now())
        group by s.id, u.id, u.status`, [hashToken(token)],
     );
     const session = rows[0];

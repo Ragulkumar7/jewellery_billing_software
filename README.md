@@ -96,10 +96,12 @@ the ERP row only — Shopify media is superseded on the next product set.
 ### Plan limitations
 
 On store plans that do not approve the Shopify `Customer` object (PII), the
-customer full sync returns `blocked: true` (never crashes), order imports fall
-back to a query without customer details, and Draft sales orders are created
-under an "Online Sale" walk-in customer. Products, inventory, and non-PII order
-data sync fully on any plan.
+customer full sync returns `blocked: true` (never crashes), and order imports
+fall back to a query without customer details. Such orders cannot be converted
+into sales invoices (an invoice requires a real customer), so the import skips
+them and flags the order (`order_customer_unavailable`) for manual review —
+they are never auto-created as drafts under a fictitious customer. Products,
+inventory, and non-PII order data sync fully on any plan.
 
 ## Scripts
 

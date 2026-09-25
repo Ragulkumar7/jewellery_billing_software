@@ -63,11 +63,11 @@ export async function productHandleExists(
 export const productSchema = z.object({
   name: z.string().trim().min(1), sku: z.string().trim().min(1), barcode: z.string().trim().nullable().optional(),
   category: z.string().trim().min(1).default("Silver"), collection: z.string().trim().nullable().optional(),
-  purity: z.string().trim().min(1).default("92.5"), gross_weight: z.number().nonnegative().default(0),
+  purity: z.string().trim().min(1).default("92.5").refine((v) => v === "92.5", { message: "Purity must be 92.5 (Sterling Silver)" }), gross_weight: z.number().nonnegative().default(0),
   net_weight: z.number().nonnegative().default(0), stone_weight: z.number().nonnegative().default(0),
   making_charge: z.number().nonnegative().default(0), stone_charge: z.number().nonnegative().default(0),
   other_charge: z.number().nonnegative().default(0), hallmark: z.string().trim().nullable().optional(),
-  gst_rate: z.number().nonnegative().default(3), stock_qty: z.number().int().nonnegative().default(0),
+  gst_rate: z.number().nonnegative().default(3).refine((v) => v === 3, { message: "GST rate must be 3%" }), stock_qty: z.number().int().nonnegative().default(0),
   min_stock_qty: z.number().int().nonnegative().default(5), status: z.enum(["Active", "Inactive"]).default("Active"),
   description: z.string().trim().max(5000).default(""),
   compare_at_price: z.number().positive().nullable().optional(),
@@ -113,7 +113,7 @@ catalogRouter.get("/api/products", authenticate, requireScope("inventory.product
   }
 });
 
-catalogRouter.post("/api/products", authenticate, requireScope("inventory.product.create"), async (req, res, next) => {
+catalogRouter.post("/api/products", authenticate, requireScope("inventory.product.create"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = productSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid product payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -138,6 +138,10 @@ catalogRouter.post("/api/products", authenticate, requireScope("inventory.produc
        values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,now()) returning *`,
       [p.name, p.sku, p.barcode || null, p.category, p.collection || null, p.purity, p.gross_weight, p.net_weight, p.stone_weight, p.making_charge, p.stone_charge, p.other_charge, p.hallmark || null, p.gst_rate, p.stock_qty, p.min_stock_qty, p.status, p.description, p.compare_at_price ?? null, p.vendor ?? null, p.product_type ?? null, handle, tags, p.seo_title ?? null, p.seo_description ?? null],
     );
+    await pool.query(
+      "insert into activity_logs (user_id, module, action, record_type, record_id, new_value, remarks) values ($1, 'Inventory', 'Created Product', 'Products', $2, $3, $4)",
+      [req.auth?.userId ?? null, rows[0].id, JSON.stringify({ name: p.name, sku: p.sku, purity: p.purity, gstRate: p.gst_rate }), `Product ${p.name} (${p.sku}) created`],
+    );
     res.status(201).json({ success: true, data: rows[0] });
   } catch (error) {
     if (error && typeof error === "object" && "code" in error && (error as { code?: string }).code === "23505") {
@@ -147,7 +151,7 @@ catalogRouter.post("/api/products", authenticate, requireScope("inventory.produc
   }
 });
 
-catalogRouter.put("/api/products/:id", authenticate, requireScope("inventory.product.edit"), async (req, res, next) => {
+catalogRouter.put("/api/products/:id", authenticate, requireScope("inventory.product.edit"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = productSchema.partial().safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid product payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -162,6 +166,10 @@ catalogRouter.put("/api/products/:id", authenticate, requireScope("inventory.pro
     const set = entries.map(([key], index) => `${key} = $${index + 1}`).join(", ");
     const { rows } = await pool.query(`update products set ${set}, stock_updated_at = now() where id = $${values.length + 1} returning *`, [...values, req.params.id]);
     if (!rows[0]) return res.status(404).json({ success: false, message: "Product not found" });
+    await pool.query(
+      "insert into activity_logs (user_id, module, action, record_type, record_id, new_value, remarks) values ($1, 'Inventory', 'Updated Product', 'Products', $2, $3, $4)",
+      [req.auth?.userId ?? null, rows[0].id, JSON.stringify(Object.fromEntries(entries)), `Product ${rows[0].name} (${rows[0].sku}) updated`],
+    );
     res.json({ success: true, data: rows[0] });
   } catch (error) { next(error); }
 });
@@ -486,7 +494,7 @@ catalogRouter.post("/api/products/:id/media", authenticate, requireScope("invent
     const productId = String(req.params.id);
     const detected = validateUpload(parsed.file.buffer);
     const image = await normalizeImage({ buffer: parsed.file.buffer, detected });
-    const shopify = createShopifyClient({ storeDomain: env.SHOPIFY_STORE_DOMAIN, accessToken: env.SHOPIFY_ADMIN_ACCESS_TOKEN, apiVersion: env.SHOPIFY_API_VERSION });
+    const shopify = createShopifyClient({ storeDomain: env.SHOPIFY_STORE_DOMAIN, accessToken: env.SHOPIFY_ADMIN_ACCESS_TOKEN, apiVersion: env.SHOPIFY_API_VERSION, ...(env.SHOPIFY_REQUEST_TIMEOUT_MS ? { timeoutMs: env.SHOPIFY_REQUEST_TIMEOUT_MS } : {}) });
     const port: ShopifyMediaPort = {
       upload: ({ buffer, filename, contentType: mimeType, alt }) => uploadProductImage(shopify, { buffer, filename, mimeType, alt }),
     };

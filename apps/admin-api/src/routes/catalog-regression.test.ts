@@ -7,6 +7,7 @@ const catalogSource = readFileSync(join(import.meta.dirname, 'catalog.ts'), 'utf
 const shopifySource = readFileSync(join(import.meta.dirname, 'shopify.ts'), 'utf-8');
 const migration023 = readFileSync(join(import.meta.dirname, '../../../../infra/postgres/migrations/023_shopify_product_media.sql'), 'utf-8');
 const migration024 = readFileSync(join(import.meta.dirname, '../../../../infra/postgres/migrations/024_make_product_media_position_deferrable.sql'), 'utf-8');
+const migration025 = readFileSync(join(import.meta.dirname, '../../../../infra/postgres/migrations/025_batch1_hardening.sql'), 'utf-8');
 
 // ---------------------------------------------------------------------------
 // S1 RBAC scope guards — each product/collection route carries a scope
@@ -150,4 +151,59 @@ test('S1 guard: exactly one product/catalog router exists', () => {
   // Only the declared exports are routers in this file; the S1 contract forbids
   // a second product router being mounted elsewhere.
   assert.equal((catalogSource.match(/export const catalogRouter/g) ?? []).length, 1);
+});
+
+// ---------------------------------------------------------------------------
+// Batch 1 Part F: the business allows exactly one purity (92.5) and one GST
+// rate (3%). The API schema must reject anything else, and migration 025 must
+// add DB-level CHECK constraints (NOT VALID) as a last line of defense.
+// ---------------------------------------------------------------------------
+test('B1 guard: productSchema refines purity to exactly 92.5', () => {
+  assert.match(catalogSource, /purity: z\.string\(\)\.trim\(\)\.min\(1\)\.default\("92\.5"\)\.refine\(\(v\) => v === "92\.5"/);
+  assert.match(catalogSource, /Purity must be 92\.5 \(Sterling Silver\)/);
+});
+
+test('B1 guard: productSchema refines gst_rate to exactly 3', () => {
+  assert.match(catalogSource, /gst_rate: z\.number\(\)\.nonnegative\(\)\.default\(3\)\.refine\(\(v\) => v === 3/);
+  assert.match(catalogSource, /GST rate must be 3%/);
+});
+
+test('B1 guard: migration 025 adds NOT VALID purity/GST CHECK constraints', () => {
+  assert.match(migration025, /ALTER TABLE products ADD CONSTRAINT products_purity_strict CHECK \(purity = '92\.5'\) NOT VALID/);
+  assert.match(migration025, /ALTER TABLE products ADD CONSTRAINT products_gst_rate_strict CHECK \(gst_rate = 3\) NOT VALID/);
+});
+
+// ---------------------------------------------------------------------------
+// Batch 1 Part H: product create/update must be audited via activity_logs.
+// ---------------------------------------------------------------------------
+test('B1 guard: product create writes a Created Product audit entry', () => {
+  assert.match(catalogSource, /'Inventory', 'Created Product', 'Products'/);
+});
+
+test('B1 guard: product update writes an Updated Product audit entry', () => {
+  assert.match(catalogSource, /'Inventory', 'Updated Product', 'Products'/);
+  assert.match(catalogSource, /JSON\.stringify\(Object\.fromEntries\(entries\)\)/);
+});
+
+// ---------------------------------------------------------------------------
+// Batch 1 Part G: customer-less Shopify orders are skipped + flagged, never
+// auto-created under a fabricated walk-in customer (convert requires a real
+// customer, so a null-customer draft would be stranded).
+// ---------------------------------------------------------------------------
+test('B1 guard: getOrCreateWalkInCustomer is gone from shopify.ts', () => {
+  assert.ok(
+    !shopifySource.includes('getOrCreateWalkInCustomer'),
+    'The walk-in customer fabricator must not exist anymore',
+  );
+});
+
+test('B1 guard: customer-less orders are skipped and flagged, not drafted', () => {
+  assert.match(shopifySource, /operation: 'order_customer_unavailable'/);
+  assert.match(shopifySource, /return \{ created: false, reason: 'customer_unavailable' \}/);
+  assert.match(shopifySource, /never fabricate a walk-in customer either/);
+});
+
+test('B1 guard: held_bills.customer_name default is dropped in migration 025', () => {
+  assert.match(migration025, /ALTER TABLE held_bills ALTER COLUMN customer_name DROP DEFAULT/);
+  assert.match(migration025, /ALTER TABLE held_bills ALTER COLUMN customer_name DROP NOT NULL/);
 });

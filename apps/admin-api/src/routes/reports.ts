@@ -1,7 +1,10 @@
 import { Router, type Router as RouterType } from "express";
 import { pool } from "../db/pool.js";
-import { authenticate, requirePermission } from "../middleware/authorization.js";
+import { authenticate, requireScope } from "../middleware/authorization.js";
+import { badRequest, serviceUnavailable } from "../middleware/http-error.js";
 import { getCurrentSilverRate, isSilverRateValid } from "../services/pricing.js";
+import { classifyMovementBucket } from "../services/stock-movements.js";
+import { buildSalesReturnsSummary } from "../services/accounting-rules.js";
 
 export const reportsRouter: RouterType = Router();
 
@@ -21,15 +24,15 @@ function dateSourceConds(from: string, to: string, source: string, dateCol: stri
 }
 
 async function currentSilverRate(): Promise<number> {
-  if (!pool) throw new Error("DATABASE_URL is not configured");
+  if (!pool) throw serviceUnavailable("DATABASE_URL is not configured");
   const rate = await getCurrentSilverRate(pool);
-  if (!isSilverRateValid(rate)) throw new Error("Silver rate is not configured. The report cannot be valued without a rate.");
+  if (!isSilverRateValid(rate)) throw badRequest("Silver rate is not configured. The report cannot be valued without a rate.");
   return rate;
 }
 
 // ---------- Sales Report ----------
 
-reportsRouter.get("/api/reports/sales", authenticate, requirePermission("reports.sales.view"), async (req, res, next) => {
+reportsRouter.get("/api/reports/sales", authenticate, requireScope("reports.sales.view"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const from = stringParam(req, "from");
@@ -55,6 +58,14 @@ reportsRouter.get("/api/reports/sales", authenticate, requirePermission("reports
     if (product) { params.push(product); conds.push(`exists (select 1 from invoice_items x where x.invoice_id = i.id and x.product_id = $${params.length})`); }
     if (category) { params.push(category); conds.push(`exists (select 1 from invoice_items x join products px on px.id = x.product_id where x.invoice_id = i.id and px.category = $${params.length})`); }
     const where = ` where ${conds.join(" and ")}`;
+
+    const retSummary = buildSalesReturnsSummary({ from, to });
+
+    const refConds: string[] = [];
+    const refParams: unknown[] = [];
+    if (from) { refParams.push(from); refConds.push(`p.payment_date >= $${refParams.length}`); }
+    if (to) { refParams.push(to); refConds.push(`p.payment_date <= $${refParams.length}`); }
+    const refWhere = refConds.length ? ` and ${refConds.join(" and ")}` : "";
 
     const [summaryRes, invoicesRes, productRes, categoryRes, customerRes, sourceRes, returnsRes, refundsRes, itemsRes] = await Promise.all([
       pool.query(`
@@ -97,16 +108,10 @@ reportsRouter.get("/api/reports/sales", authenticate, requirePermission("reports
         select i.source, count(*)::int as orders, coalesce(sum(i.grand_total),0)::float8 as sales
         from invoices i${where}
         group by i.source`, params),
-      pool.query(`
-        select coalesce(sum(i.grand_total),0)::float8 as returns_value, count(*)::int as returns_count
-        from invoices i where i.status = 'Returned'
-          ${from ? ` and i.invoice_date >= $1` : ""} ${to ? ` and i.invoice_date <= $2` : ""}`,
-        [from ? from : null, to ? to : null].filter((v) => v !== null)),
+      pool.query(retSummary.sql, retSummary.params),
       pool.query(`
         select coalesce(sum(p.amount),0)::float8 as refunds, count(*)::int as refunds_count
-        from payments p where p.payment_type = 'Refund' and p.status = 'Completed'
-          ${from ? ` and p.payment_date >= $1` : ""} ${to ? ` and p.payment_date <= $2` : ""}`,
-        [from ? from : null, to ? to : null].filter((v) => v !== null)),
+        from payments p where p.payment_type = 'Refund' and p.status = 'Completed'${refWhere}`, refParams),
       pool.query(`
         select coalesce(sum(it.quantity),0)::int as items_sold
         from invoices i join invoice_items it on it.invoice_id = i.id${where}`, params),
@@ -118,6 +123,7 @@ reportsRouter.get("/api/reports/sales", authenticate, requirePermission("reports
     const returns = returnsRes.rows[0] || {};
     const refunds = refundsRes.rows[0] || {};
     const itemsSold = Number(itemsRes.rows[0]?.items_sold || 0);
+    const returnsValue = Number(returns.returns_value || 0);
 
     res.json({
       success: true,
@@ -132,10 +138,11 @@ reportsRouter.get("/api/reports/sales", authenticate, requirePermission("reports
           itemsSold,
           paid: Number(s.paid || 0),
           outstanding: Number(s.outstanding || 0),
-          returns: Number(returns.returns_value || 0),
+          returns: returnsValue,
           returnsCount: Number(returns.returns_count || 0),
           refunds: Number(refunds.refunds || 0),
           refundsCount: Number(refunds.refunds_count || 0),
+          netSalesAfterReturns: Math.round((netSales - returnsValue) * 100) / 100,
           avgInvoice: invoiceCount ? Math.round((netSales / invoiceCount) * 100) / 100 : 0,
         },
         invoices: invoicesRes.rows,
@@ -150,7 +157,7 @@ reportsRouter.get("/api/reports/sales", authenticate, requirePermission("reports
 
 // ---------- Business Report ----------
 
-reportsRouter.get("/api/reports/business", authenticate, requirePermission("reports.business.view"), async (req, res, next) => {
+reportsRouter.get("/api/reports/business", authenticate, requireScope("reports.business.view"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   const db = pool;
   try {
@@ -180,7 +187,7 @@ reportsRouter.get("/api/reports/business", authenticate, requirePermission("repo
            from expenses where status in ('Approved','Paid') and expense_date between $1 and $2`, [sf, st]),
         db.query(
           `select coalesce(sum(grand_total),0)::float8 as value, count(*)::int as count
-           from invoices where status = 'Returned' and invoice_date between $1 and $2`, [sf, st]),
+           from sales_returns where status = 'Processed' and return_date between $1 and $2`, [sf, st]),
         db.query(
           `select count(*)::int as orders, coalesce(sum(amount),0)::float8 as value
            from shopify_orders where order_date between $1::timestamp and $2::timestamp`, [sf, st]),
@@ -270,7 +277,7 @@ reportsRouter.get("/api/reports/business", authenticate, requirePermission("repo
 
 // ---------- GST Report ----------
 
-reportsRouter.get("/api/reports/gst", authenticate, requirePermission("reports.gst.view"), async (req, res, next) => {
+reportsRouter.get("/api/reports/gst", authenticate, requireScope("reports.gst.view"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const from = stringParam(req, "from");
@@ -281,7 +288,14 @@ reportsRouter.get("/api/reports/gst", authenticate, requirePermission("reports.g
     if (to) { params.push(to); conds.push(`invoice_date <= $${params.length}`); }
     const where = conds.length ? ` and ${conds.join(" and ")}` : "";
 
-    const [salesRes, purchasesRes] = await Promise.all([
+    const retSummary = buildSalesReturnsSummary({ from, to });
+    const piConds: string[] = [];
+    const piParams: unknown[] = [];
+    if (from) { piParams.push(from); piConds.push(`i.pi_date >= $${piParams.length}`); }
+    if (to) { piParams.push(to); piConds.push(`i.pi_date <= $${piParams.length}`); }
+    const piWhere = piConds.length ? ` and ${piConds.join(" and ")}` : "";
+
+    const [salesRes, purchasesRes, returnsRes] = await Promise.all([
       pool.query(`
         select i.invoice_number, i.invoice_date::text as invoice_date, i.customer_name as party,
           i.subtotal::float8 as taxable_value, i.discount::float8 as discount,
@@ -291,21 +305,24 @@ reportsRouter.get("/api/reports/gst", authenticate, requirePermission("reports.g
         order by i.invoice_date desc`, params),
       pool.query(`
         select i.pi_number, i.pi_date::text as pi_date, s.name as party,
-          (i.subtotal - i.discount)::float8 as taxable_value, i.discount::float8 as discount,
+          i.subtotal::float8 as taxable_value, i.discount::float8 as discount,
           i.gst_amount::float8 as gst_amount, i.grand_total::float8 as grand_total, i.status
         from purchase_invoices i left join suppliers s on s.id = i.supplier_id
-        where i.status in ('Approved','Partially Paid','Paid')
-          ${from ? ` and i.pi_date >= $1` : ""} ${to ? ` and i.pi_date <= $2` : ""}
+        where i.status in ('Approved','Partially Paid','Paid')${piWhere}
         order by i.pi_date desc`,
-        [from ? from : null, to ? to : null].filter((v) => v !== null)),
+        piParams),
+      pool.query(retSummary.sql, retSummary.params),
     ]);
 
     const sales = salesRes.rows;
     const purchases = purchasesRes.rows;
+    const returnsRow = returnsRes.rows[0] ?? {};
     const sumTax = (rows: any[]) => rows.reduce((s, r) => s + Number(r.taxable_value || 0), 0);
     const sumGst = (rows: any[]) => rows.reduce((s, r) => s + Number(r.gst_amount || 0), 0);
     const salesGst = sumGst(sales);
     const purchaseGst = sumGst(purchases);
+    const returnsGst = Number(returnsRow.returns_gst || 0);
+    const returnsValue = Number(returnsRow.returns_value || 0);
 
     res.json({
       success: true,
@@ -321,7 +338,10 @@ reportsRouter.get("/api/reports/gst", authenticate, requirePermission("reports.g
           purchaseSgst: Math.round((purchaseGst / 2) * 100) / 100,
           purchaseIgst: 0,
           purchaseTotalGst: purchaseGst,
-          netGst: Math.round((salesGst - purchaseGst) * 100) / 100,
+          salesReturns: returnsValue,
+          returnsGst,
+          returnsCount: Number(returnsRow.returns_count || 0),
+          netGst: Math.round((salesGst - purchaseGst - returnsGst) * 100) / 100,
         },
         sales,
         purchases,
@@ -332,7 +352,7 @@ reportsRouter.get("/api/reports/gst", authenticate, requirePermission("reports.g
 
 // ---------- Sales Analytics ----------
 
-reportsRouter.get("/api/reports/analytics", authenticate, requirePermission("reports.analytics.view"), async (req, res, next) => {
+reportsRouter.get("/api/reports/analytics", authenticate, requireScope("reports.analytics.view"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const from = stringParam(req, "from");
@@ -343,6 +363,12 @@ reportsRouter.get("/api/reports/analytics", authenticate, requirePermission("rep
     const limit = Number.isFinite(rawLimit) ? Math.min(10, Math.max(1, Math.trunc(rawLimit))) : 5;
     const invConds = dateSourceConds(from, to, source, "i.invoice_date", "i.source");
     const baseConds = dateSourceConds(from, to, "", "invoice_date", "source");
+
+    const retConds: string[] = [];
+    const retParams: unknown[] = [];
+    if (from) { retParams.push(from); retConds.push(`r.return_date >= $${retParams.length}`); }
+    if (to) { retParams.push(to); retConds.push(`r.return_date <= $${retParams.length}`); }
+    const retWhere = retConds.length ? ` and ${retConds.join(" and ")}` : "";
 
     const [kpisRes, trendRes, productsRes, customersRes, categoriesRes, paymentsRes, sourcesRes, returnsRes] = await Promise.all([
       pool.query(`
@@ -386,10 +412,9 @@ reportsRouter.get("/api/reports/analytics", authenticate, requirePermission("rep
         from invoices where status not in ('Draft','Cancelled','Returned') and ${baseConds.cond}
         group by source`, baseConds.params),
       pool.query(`
-        select coalesce(sum(grand_total),0)::float8 as value, count(*)::int as count
-        from invoices where status = 'Returned'
-          ${from ? ` and invoice_date >= $1` : ""} ${to ? ` and invoice_date <= $2` : ""}`,
-        [from ? from : null, to ? to : null].filter((v) => v !== null)),
+        select coalesce(sum(r.grand_total),0)::float8 as value, count(*)::int as count
+        from sales_returns r
+        where r.status = 'Processed'${retWhere}`, retParams),
     ]);
 
     const k = kpisRes.rows[0] || {};
@@ -423,7 +448,7 @@ reportsRouter.get("/api/reports/analytics", authenticate, requirePermission("rep
 
 // ---------- Inventory Report ----------
 
-reportsRouter.get("/api/reports/inventory", authenticate, requirePermission("reports.inventory.view"), async (req, res, next) => {
+reportsRouter.get("/api/reports/inventory", authenticate, requireScope("reports.inventory.view"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const from = stringParam(req, "from");
@@ -493,18 +518,20 @@ reportsRouter.get("/api/reports/inventory", authenticate, requirePermission("rep
       const closing = Number(p.closing);
       const opening = closing - Number(p.net_movement || 0);
       const rows = movementsRes.rows.filter((m: any) => m.product_id === p.id);
-      let purchased = 0, sold = 0, returned = 0, adjusted = 0;
+      let purchased = 0, sold = 0, returned = 0, salesReturned = 0, adjusted = 0;
       for (const m of rows) {
         const q = Number(m.quantity_change);
-        if (m.movement_type === "Purchase Receipt") purchased += q;
-        else if (m.movement_type === "Sale") sold += -q;
-        else if (m.movement_type === "Purchase Return") returned += -q;
+        const bucket = classifyMovementBucket(m.movement_type);
+        if (bucket === "purchased") purchased += q;
+        else if (bucket === "sold") sold += -q;
+        else if (bucket === "returned") returned += -q;
+        else if (bucket === "salesReturned") salesReturned += q;
         else adjusted += q;
       }
       return {
         id: p.id, sku: p.sku, name: p.name, category: p.category, purity: p.purity,
         netWeight: Number(p.net_weight), makingCharge: Number(p.making_charge),
-        opening, purchased, sold, returned, adjusted, closing,
+        opening, purchased, sold, returned, salesReturned, adjusted, closing,
         minStock: Number(p.min_stock_qty), soldQty: Number(p.sold_qty || 0),
         value: Math.round((Number(p.net_weight) * silverRate + Number(p.making_charge)) * closing * 100) / 100,
       };

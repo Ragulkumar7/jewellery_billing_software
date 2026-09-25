@@ -1,13 +1,13 @@
 import { Router, type Router as RouterType } from "express";
 import { z } from "zod";
 import { pool } from "../db/pool.js";
-import { authenticate, requirePermission, type AuthenticatedRequest } from "../middleware/authorization.js";
+import { authenticate, requireScope, scopeFilter, type AuthenticatedRequest } from "../middleware/authorization.js";
+import { badRequest, conflict, notFound } from "../middleware/http-error.js";
+import { ledgerSign, paymentLedgerCaseSql } from "../services/accounting-rules.js";
+import { patchEntries } from "../utils/patch-entries.js";
+import { derivePaymentStatus, round2 } from "../services/finance.js";
 
 export const accountsRouter: RouterType = Router();
-
-function round2(n: number): number {
-  return Math.round((n + Number.EPSILON) * 100) / 100;
-}
 
 const actionPastTense: Record<string, string> = { Approve: "Approved", Cancel: "Cancelled", Reject: "Rejected", Pay: "Paid" };
 function pastTense(action: string): string {
@@ -16,7 +16,7 @@ function pastTense(action: string): string {
 
 // ---------- Summary ----------
 
-accountsRouter.get("/api/accounts/summary", authenticate, requirePermission("accounts.ledger.view"), async (_req, res, next) => {
+accountsRouter.get("/api/accounts/summary", authenticate, requireScope("accounts.ledger.view"), async (_req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const [receivableRes, payableRes, expenseRes, paymentRes] = await Promise.all([
@@ -41,7 +41,7 @@ accountsRouter.get("/api/accounts/summary", authenticate, requirePermission("acc
 
 // ---------- Expenses ----------
 
-accountsRouter.get("/api/expenses", authenticate, requirePermission("accounts.expense.view"), async (req, res, next) => {
+accountsRouter.get("/api/expenses", authenticate, requireScope("accounts.expense.view", "e.created_by"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const q = req.query.q ? String(req.query.q).trim() : null;
@@ -53,6 +53,8 @@ accountsRouter.get("/api/expenses", authenticate, requirePermission("accounts.ex
     const limit = Math.min(200, Math.max(1, Number(req.query.limit || 50)));
     const conditions: string[] = [];
     const params: unknown[] = [];
+    const ownerFilter = scopeFilter(req, "accounts.expense.view", "e.created_by", params);
+    if (ownerFilter) conditions.push(ownerFilter);
     if (status) { params.push(status); conditions.push(`e.status = $${params.length}`); }
     if (category) { params.push(category); conditions.push(`e.category = $${params.length}`); }
     if (method) { params.push(method); conditions.push(`e.payment_method = $${params.length}`); }
@@ -76,16 +78,18 @@ accountsRouter.get("/api/expenses", authenticate, requirePermission("accounts.ex
   } catch (error) { next(error); }
 });
 
-accountsRouter.get("/api/expenses/:id", authenticate, requirePermission("accounts.expense.view"), async (req, res, next) => {
+accountsRouter.get("/api/expenses/:id", authenticate, requireScope("accounts.expense.view", "e.created_by"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
+    const params: unknown[] = [req.params.id];
+    const ownerFilter = scopeFilter(req, "accounts.expense.view", "e.created_by", params);
     const { rows } = await pool.query(`
       select e.*, e.amount::float8 as amount,
         u.name as created_by_name, a.name as approved_by_name
       from expenses e
         left join users u on u.id = e.created_by
         left join users a on a.id = e.approved_by
-      where e.id = $1`, [req.params.id],
+      where e.id = $1${ownerFilter ? ` and ${ownerFilter}` : ""}`, params,
     );
     if (!rows[0]) return res.status(404).json({ success: false, message: "Expense not found" });
     res.json({ success: true, data: rows[0] });
@@ -104,7 +108,7 @@ const expenseSchema = z.object({
   status: z.enum(["Pending", "Paid"]).optional(),
 });
 
-accountsRouter.post("/api/expenses", authenticate, requirePermission("accounts.expense.create"), async (req: AuthenticatedRequest, res, next) => {
+accountsRouter.post("/api/expenses", authenticate, requireScope("accounts.expense.create", "created_by"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = expenseSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid expense payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -116,13 +120,20 @@ accountsRouter.post("/api/expenses", authenticate, requirePermission("accounts.e
     const created = await client.query(
       `insert into expenses (category, expense_date, amount, payment_method, payment_reference, description, remarks, receipt_url, status, payment_date, paid_at, paid_by, created_by)
        values ($1,$2,$3,$4,$5,$6,$7,$8, $9, $10, $11, $12, $13) returning *`,
-      [e.category, e.expense_date ?? new Date().toISOString().slice(0, 10), e.amount, e.payment_method, e.payment_reference ?? null, e.description ?? null, e.remarks ?? null, e.receipt_url ?? null, paid ? "Paid" : "Pending", paid ? (e.expense_date ?? new Date().toISOString().slice(0, 10)) : null, paid ? req.auth?.userId ?? null : null, paid ? req.auth?.userId ?? null : null, req.auth?.userId ?? null],
+      [e.category, e.expense_date ?? new Date().toISOString().slice(0, 10), e.amount, e.payment_method, e.payment_reference ?? null, e.description ?? null, e.remarks ?? null, e.receipt_url ?? null, paid ? "Paid" : "Pending", paid ? (e.expense_date ?? new Date().toISOString().slice(0, 10)) : null, paid ? new Date().toISOString() : null, paid ? req.auth?.userId ?? null : null, req.auth?.userId ?? null],
     );
     const expense = created.rows[0];
     if (paid) {
       await client.query(
         "insert into payments (payment_number, direction, payment_type, party_name, party_id, reference, amount, payment_method, status, notes, payment_date, created_by) values ('PAY-' || to_char(current_date, 'YYYY') || '-' || nextval('payment_number_seq'), 'Outgoing', 'Expense Payment', $1, NULL, $2, $3, $4, 'Completed', $5, $6, $7) returning *",
         [e.category, expense.expense_number, e.amount, e.payment_method, e.description ?? null, e.expense_date ?? new Date().toISOString().slice(0, 10), req.auth?.userId ?? null],
+      );
+      // Every payment the ERP records must be mirrored in the write-only ledger
+      // journal. The create-with-Paid path posts payment AND ledger atomically —
+      // identical semantics to the dedicated expense payment route below.
+      await client.query(
+        "insert into ledger_entries (transaction_type, reference, debit, credit, description, created_by) values ('Expense', $1, $2, 0, $3, $4)",
+        [expense.expense_number, e.amount, `Expense ${expense.expense_number} (${e.category}) paid` + (e.description ? ` — ${e.description}` : ""), req.auth?.userId ?? null],
       );
     }
     await client.query("insert into activity_logs (user_id, module, action, record_id, record_type, new_value, remarks) values ($1, 'Accounts', $2, $3, 'Expense', $4, $5)", [req.auth?.userId ?? null, paid ? "Created Expense — Paid" : "Created Expense", expense.id, JSON.stringify({ expenseNumber: expense.expense_number, category: e.category, amount: e.amount, status: expense.status }), `Expense ${expense.expense_number} created — ₹${e.amount}${paid ? " (paid)" : ""}`]);
@@ -136,17 +147,19 @@ accountsRouter.post("/api/expenses", authenticate, requirePermission("accounts.e
   }
 });
 
-accountsRouter.put("/api/expenses/:id", authenticate, requirePermission("accounts.expense.edit"), async (req: AuthenticatedRequest, res, next) => {
+accountsRouter.put("/api/expenses/:id", authenticate, requireScope("accounts.expense.edit", "created_by"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = expenseSchema.partial().safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid expense payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   const e = parsed.data;
+  const supplied = new Map(patchEntries(req.body, e));
   const sets: string[] = [];
   const values: unknown[] = [];
   const fields: (keyof typeof e)[] = ["category", "expense_date", "amount", "payment_method", "payment_reference", "description", "remarks", "receipt_url"];
   for (const f of fields) {
-    if (e[f] !== undefined) {
-      values.push(e[f] === null ? null : e[f]);
+    if (supplied.has(f)) {
+      const v = supplied.get(f);
+      values.push(v === null ? null : v);
       sets.push(`${f} = $${values.length}`);
     }
   }
@@ -156,8 +169,12 @@ accountsRouter.put("/api/expenses/:id", authenticate, requirePermission("account
   const client = await pool.connect();
   try {
     await client.query("begin");
+    const ownerParams: unknown[] = [req.params.id];
+    const ownerFilter = scopeFilter(req, "accounts.expense.edit", "created_by", ownerParams);
+    const ownerCheck = await client.query(`select id from expenses where id = $1${ownerFilter ? ` and ${ownerFilter}` : ""}`, ownerParams);
+    if (!ownerCheck.rows[0]) throw notFound("Expense not found");
     const { rows } = await client.query(`update expenses set ${sets.join(", ")} where id = $${values.length} returning *`, values);
-    if (!rows[0]) throw new Error("Expense not found");
+    if (!rows[0]) throw notFound("Expense not found");
     await client.query("insert into activity_logs (user_id, module, action, record_id, record_type, new_value) values ($1, 'Accounts', 'Edited Expense', $2, 'Expense', $3)", [req.auth?.userId ?? null, rows[0].id, JSON.stringify({ expenseNumber: rows[0].expense_number, ...e })]);
     await client.query("commit");
     res.json({ success: true, data: rows[0] });
@@ -171,7 +188,7 @@ accountsRouter.put("/api/expenses/:id", authenticate, requirePermission("account
 
 const expenseStatusSchema = z.object({ action: z.enum(["Approve", "Cancel"]), reason: z.string().max(1000).optional().nullable() });
 
-accountsRouter.post("/api/expenses/:id/status", authenticate, requirePermission("accounts.expense.view"), async (req: AuthenticatedRequest, res, next) => {
+accountsRouter.post("/api/expenses/:id/status", authenticate, requireScope("accounts.expense.view", "created_by"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = expenseStatusSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid expense action", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -181,15 +198,17 @@ accountsRouter.post("/api/expenses/:id/status", authenticate, requirePermission(
   const client = await pool.connect();
   try {
     await client.query("begin");
-    const expenseResult = await client.query("select * from expenses where id = $1 for update", [req.params.id]);
+    const expenseParams: unknown[] = [req.params.id];
+    const expenseOwnerFilter = scopeFilter(req, "accounts.expense.view", "created_by", expenseParams);
+    const expenseResult = await client.query(`select * from expenses where id = $1${expenseOwnerFilter ? ` and ${expenseOwnerFilter}` : ""} for update`, expenseParams);
     const expense = expenseResult.rows[0];
-    if (!expense) throw new Error("Expense not found");
-    if (expense.status === "Cancelled") throw new Error("Cancelled expenses cannot be modified");
+    if (!expense) throw notFound("Expense not found");
+    if (expense.status === "Cancelled") throw conflict("Cancelled expenses cannot be modified");
     if (action === "Approve") {
-      if (!["Pending", "Approved"].includes(expense.status)) throw new Error(`Only pending expenses can be approved (current: ${expense.status})`);
+      if (!["Pending", "Approved"].includes(expense.status)) throw conflict(`Only pending expenses can be approved (current: ${expense.status})`);
       await client.query("update expenses set status = 'Approved', approved_at = now(), approved_by = $2, updated_at = now() where id = $1", [expense.id, req.auth?.userId ?? null]);
     } else {
-      if (expense.status === "Paid") throw new Error("Paid expenses cannot be cancelled");
+      if (expense.status === "Paid") throw conflict("Paid expenses cannot be cancelled");
       await client.query("update expenses set status = 'Cancelled', updated_at = now() where id = $1", [expense.id]);
     }
     await client.query("insert into activity_logs (user_id, module, action, record_id, record_type, new_value, remarks) values ($1, 'Accounts', $2, $3, 'Expense', $4, $5)", [req.auth?.userId ?? null, `${pastTense(action)} Expense`, expense.id, JSON.stringify({ expenseNumber: expense.expense_number, toStatus: action === "Approve" ? "Approved" : "Cancelled" }), `Expense ${expense.expense_number} ${pastTense(action).toLowerCase()}${reason ? ` — ${reason}` : ""}`]);
@@ -205,7 +224,7 @@ accountsRouter.post("/api/expenses/:id/status", authenticate, requirePermission(
 });
 
 // Record a payment against an expense — marks it Paid and posts an outgoing payment.
-accountsRouter.post("/api/expenses/:id/payment", authenticate, requirePermission("accounts.payment.create"), async (req: AuthenticatedRequest, res, next) => {
+accountsRouter.post("/api/expenses/:id/payment", authenticate, requireScope("accounts.payment.create", "created_by"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = z.object({ amount: z.number().positive().optional(), method: z.string().min(1).default("Cash"), reference: z.string().max(100).optional().nullable(), payment_date: z.string().date().optional(), notes: z.string().max(500).optional().nullable() }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid payment payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -213,11 +232,13 @@ accountsRouter.post("/api/expenses/:id/payment", authenticate, requirePermission
   const client = await pool.connect();
   try {
     await client.query("begin");
-    const expenseResult = await client.query("select * from expenses where id = $1 for update", [req.params.id]);
+    const expenseParams: unknown[] = [req.params.id];
+    const expenseOwnerFilter = scopeFilter(req, "accounts.payment.create", "created_by", expenseParams);
+    const expenseResult = await client.query(`select * from expenses where id = $1${expenseOwnerFilter ? ` and ${expenseOwnerFilter}` : ""} for update`, expenseParams);
     const expense = expenseResult.rows[0];
-    if (!expense) throw new Error("Expense not found");
-    if (expense.status === "Paid") throw new Error("Expense is already paid");
-    if (expense.status === "Cancelled") throw new Error("Cancelled expenses cannot be paid");
+    if (!expense) throw notFound("Expense not found");
+    if (expense.status === "Paid") throw conflict("Expense is already paid");
+    if (expense.status === "Cancelled") throw conflict("Cancelled expenses cannot be paid");
     const payAmount = amount ?? Number(expense.amount);
     const paymentResult = await client.query(
       "insert into payments (payment_number, direction, payment_type, party_name, party_id, reference, amount, payment_method, status, notes, payment_date, created_by) values ('PAY-' || to_char(current_date, 'YYYY') || '-' || nextval('payment_number_seq'), 'Outgoing', 'Expense Payment', $1, NULL, $2, $3, $4, 'Completed', $5, $6, $7) returning *",
@@ -238,7 +259,7 @@ accountsRouter.post("/api/expenses/:id/payment", authenticate, requirePermission
 
 // ---------- Payments ----------
 
-accountsRouter.get("/api/payments", authenticate, requirePermission("accounts.payment.view"), async (req, res, next) => {
+accountsRouter.get("/api/payments", authenticate, requireScope("accounts.payment.view", "p.created_by"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const q = req.query.q ? String(req.query.q).trim() : null;
@@ -251,6 +272,8 @@ accountsRouter.get("/api/payments", authenticate, requirePermission("accounts.pa
     const limit = Math.min(200, Math.max(1, Number(req.query.limit || 50)));
     const conditions: string[] = [];
     const params: unknown[] = [];
+    const ownerFilter = scopeFilter(req, "accounts.payment.view", "p.created_by", params);
+    if (ownerFilter) conditions.push(ownerFilter);
     if (direction) { params.push(direction); conditions.push(`p.direction = $${params.length}`); }
     if (type) { params.push(type); conditions.push(`p.payment_type = $${params.length}`); }
     if (method) { params.push(method); conditions.push(`p.payment_method = $${params.length}`); }
@@ -287,12 +310,14 @@ const paymentSchema = z.object({
   expenseId: z.string().uuid().optional().nullable(),
 });
 
-accountsRouter.get("/api/payments/:id", authenticate, requirePermission("accounts.payment.view"), async (req, res, next) => {
+accountsRouter.get("/api/payments/:id", authenticate, requireScope("accounts.payment.view", "p.created_by"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
+    const params: unknown[] = [req.params.id];
+    const ownerFilter = scopeFilter(req, "accounts.payment.view", "p.created_by", params);
     const { rows } = await pool.query(
       `select p.*, p.amount::float8 as amount, p.payment_date::text as payment_date, u.name as created_by_name
-       from payments p left join users u on u.id = p.created_by where p.id = $1`, [req.params.id],
+       from payments p left join users u on u.id = p.created_by where p.id = $1${ownerFilter ? ` and ${ownerFilter}` : ""}`, params,
     );
     if (!rows[0]) return res.status(404).json({ success: false, message: "Payment not found" });
     res.json({ success: true, data: rows[0] });
@@ -302,7 +327,7 @@ accountsRouter.get("/api/payments/:id", authenticate, requirePermission("account
 // Receive / make a payment. Optional settlement: incoming payments may reference a sales
 // invoice (invoiceId), outgoing supplier payments a purchase invoice (piId), and expense
 // payments an expense (expenseId).
-accountsRouter.post("/api/payments", authenticate, requirePermission("accounts.payment.create"), async (req: AuthenticatedRequest, res, next) => {
+accountsRouter.post("/api/payments", authenticate, requireScope("accounts.payment.create", "created_by"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = paymentSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid payment payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -317,15 +342,17 @@ accountsRouter.post("/api/payments", authenticate, requirePermission("accounts.p
     let invoiceRef: string | null = null;
 
     if (p.invoiceId) {
-      const invRes = await client.query("select * from invoices where id = $1 for update", [p.invoiceId]);
+      const invParams: unknown[] = [p.invoiceId];
+      const invOwnerFilter = scopeFilter(req, "accounts.payment.create", "salesperson_id", invParams);
+      const invRes = await client.query(`select * from invoices where id = $1${invOwnerFilter ? ` and ${invOwnerFilter}` : ""} for update`, invParams);
       const inv = invRes.rows[0];
-      if (!inv) throw new Error("Sales invoice not found");
-      if (["Cancelled", "Returned", "Draft"].includes(inv.status)) throw new Error(`Payments cannot be recorded on ${inv.status} invoices`);
-      if (p.amount > Number(inv.outstanding_balance) + 0.001) throw new Error(`Payment exceeds the outstanding balance of ${inv.outstanding_balance}`);
+      if (!inv) throw notFound("Sales invoice not found");
+      if (["Cancelled", "Returned", "Draft"].includes(inv.status)) throw conflict(`Payments cannot be recorded on ${inv.status} invoices`);
+      if (p.amount > Number(inv.outstanding_balance) + 0.001) throw badRequest(`Payment exceeds the outstanding balance of ${inv.outstanding_balance}`);
       const newPaid = round2(Number(inv.amount_paid) + p.amount);
       const newOutstanding = round2(Number(inv.grand_total) - newPaid);
-      const newStatus = newOutstanding <= 0 ? "Paid" : "Partially Paid";
-      await client.query("update invoices set amount_paid = $2, outstanding_balance = $3, payment_status = $4, updated_at = now() where id = $1", [inv.id, newPaid, newOutstanding, newStatus]);
+      const newStatus = derivePaymentStatus(newOutstanding);
+      await client.query("update invoices set amount_paid = $2, outstanding_balance = $3, payment_status = $4, status = $4, updated_at = now() where id = $1", [inv.id, newPaid, newOutstanding, newStatus]);
       if (inv.customer_id) await client.query("update customers set outstanding_balance = greatest(0, outstanding_balance - $1) where id = $2", [p.amount, inv.customer_id]);
       partyName = inv.customer_name;
       partyId = inv.customer_id ?? null;
@@ -335,14 +362,16 @@ accountsRouter.post("/api/payments", authenticate, requirePermission("accounts.p
     }
 
     if (p.piId) {
-      const piRes = await client.query("select * from purchase_invoices where id = $1 for update", [p.piId]);
+      const piParams: unknown[] = [p.piId];
+      const piOwnerFilter = scopeFilter(req, "accounts.payment.create", "created_by", piParams);
+      const piRes = await client.query(`select * from purchase_invoices where id = $1${piOwnerFilter ? ` and ${piOwnerFilter}` : ""} for update`, piParams);
       const pi = piRes.rows[0];
-      if (!pi) throw new Error("Purchase invoice not found");
-      if (!["Approved", "Partially Paid", "Paid"].includes(pi.status)) throw new Error(`Payments can only be recorded on approved invoices (current: ${pi.status})`);
-      if (p.amount > Number(pi.outstanding_balance) + 0.001) throw new Error(`Payment exceeds the outstanding balance of ${pi.outstanding_balance}`);
+      if (!pi) throw notFound("Purchase invoice not found");
+      if (!["Approved", "Partially Paid", "Paid"].includes(pi.status)) throw conflict(`Payments can only be recorded on approved invoices (current: ${pi.status})`);
+      if (p.amount > Number(pi.outstanding_balance) + 0.001) throw badRequest(`Payment exceeds the outstanding balance of ${pi.outstanding_balance}`);
       const newPaid = round2(Number(pi.amount_paid) + p.amount);
       const newOutstanding = round2(Number(pi.grand_total) - newPaid);
-      const newPaymentStatus = newOutstanding <= 0 ? "Paid" : "Partially Paid";
+      const newPaymentStatus = derivePaymentStatus(newOutstanding);
       await client.query("update purchase_invoices set amount_paid = $2, outstanding_balance = $3, payment_status = $4, status = $4, updated_at = now() where id = $1", [pi.id, newPaid, newOutstanding, newPaymentStatus]);
       await client.query("update suppliers set outstanding_balance = greatest(0, outstanding_balance - $1) where id = $2", [p.amount, pi.supplier_id]);
       const supplierRes = await client.query("select name from suppliers where id = $1", [pi.supplier_id]);
@@ -353,11 +382,13 @@ accountsRouter.post("/api/payments", authenticate, requirePermission("accounts.p
     }
 
     if (p.expenseId) {
-      const expRes = await client.query("select * from expenses where id = $1 for update", [p.expenseId]);
+      const expParams: unknown[] = [p.expenseId];
+      const expOwnerFilter = scopeFilter(req, "accounts.payment.create", "created_by", expParams);
+      const expRes = await client.query(`select * from expenses where id = $1${expOwnerFilter ? ` and ${expOwnerFilter}` : ""} for update`, expParams);
       const exp = expRes.rows[0];
-      if (!exp) throw new Error("Expense not found");
-      if (exp.status === "Paid") throw new Error("Expense is already paid");
-      if (exp.status === "Cancelled") throw new Error("Cancelled expenses cannot be paid");
+      if (!exp) throw notFound("Expense not found");
+      if (exp.status === "Paid") throw conflict("Expense is already paid");
+      if (exp.status === "Cancelled") throw conflict("Cancelled expenses cannot be paid");
       await client.query("update expenses set status = 'Paid', payment_reference = coalesce($2, payment_reference), payment_date = $3, paid_at = now(), paid_by = $4, updated_at = now() where id = $1", [exp.id, p.reference ?? null, p.payment_date ?? new Date().toISOString().slice(0, 10), req.auth?.userId ?? null]);
       partyName = exp.category;
       reference = exp.expense_number;
@@ -371,8 +402,9 @@ accountsRouter.post("/api/payments", authenticate, requirePermission("accounts.p
     const description = p.direction === "Incoming"
       ? `Payment received${invoiceRef ? ` on ${invoiceRef}` : p.notes ? "" : ""}${p.notes ? ` — ${p.notes}` : ""}`
       : `Payment made${reference ? ` on ${reference}` : ""}${p.notes ? ` — ${p.notes}` : ""}`;
+    const sign = ledgerSign(p.direction, txLabel, p.amount);
     await client.query("insert into ledger_entries (transaction_type, reference, debit, credit, description, created_by) values ($1, $2, $3, $4, $5, $6)",
-      [txLabel, reference, p.direction === "Outgoing" ? p.amount : 0, p.direction === "Incoming" ? p.amount : 0, description, req.auth?.userId ?? null],
+      [txLabel, reference, sign.debit, sign.credit, description, req.auth?.userId ?? null],
     );
     await client.query("insert into activity_logs (user_id, module, action, record_id, record_type, new_value, remarks) values ($1, 'Accounts', $2, $3, 'Payment', $4, $5)", [req.auth?.userId ?? null, p.direction === "Incoming" ? "Received Payment" : "Made Payment", paymentResult.rows[0].id, JSON.stringify({ paymentNumber: paymentResult.rows[0].payment_number, direction: p.direction, type: txLabel, amount: p.amount, method: p.payment_method }), `${p.direction === "Incoming" ? "Received" : "Paid"} ₹${p.amount}${reference ? ` on ${reference}` : ""} via ${p.payment_method}`]);
     await client.query("commit");
@@ -386,15 +418,23 @@ accountsRouter.post("/api/payments", authenticate, requirePermission("accounts.p
 });
 
 // Cancel / void a payment, reversing any settlement applied to invoices.
-accountsRouter.post("/api/payments/:id/cancel", authenticate, requirePermission("accounts.payment.cancel"), async (req: AuthenticatedRequest, res, next) => {
+accountsRouter.post("/api/payments/:id/cancel", authenticate, requireScope("accounts.payment.cancel", "created_by"), async (req: AuthenticatedRequest, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   const client = await pool.connect();
   try {
     await client.query("begin");
-    const payRes = await client.query("select * from payments where id = $1 for update", [req.params.id]);
+    const payParams: unknown[] = [req.params.id];
+    const payOwnerFilter = scopeFilter(req, "accounts.payment.cancel", "created_by", payParams);
+    const payRes = await client.query(`select * from payments where id = $1${payOwnerFilter ? ` and ${payOwnerFilter}` : ""} for update`, payParams);
     const payment = payRes.rows[0];
-    if (!payment) throw new Error("Payment not found");
-    if (payment.status === "Cancelled") throw new Error("Payment is already cancelled");
+    if (!payment) throw notFound("Payment not found");
+    if (payment.status === "Cancelled") throw conflict("Payment is already cancelled");
+    // A gateway-captured payment (Razorpay) holds money at the gateway — the ERP
+    // cannot void it without faking a refund. Block ERP-side cancellation and
+    // force a real gateway refund instead (Part C hardening).
+    if (payment.gateway_payment_id) {
+      throw conflict(`Payment ${payment.payment_number} was captured via ${payment.gateway ?? "Razorpay"} (${payment.gateway_payment_id}). Refund it at the gateway dashboard — the ERP does not fake gateway refunds.`);
+    }
     const amount = Number(payment.amount);
 
     if (payment.reference) {
@@ -421,6 +461,11 @@ accountsRouter.post("/api/payments/:id/cancel", authenticate, requirePermission(
       }
     }
 
+    const reversalSign = ledgerSign(payment.direction, payment.payment_type, amount);
+    await client.query(
+      "insert into ledger_entries (transaction_type, reference, debit, credit, description, created_by) values ('Payment Cancelled', $1, $2, $3, $4, $5)",
+      [payment.payment_number, reversalSign.credit, reversalSign.debit, `Reversal of cancelled payment ${payment.payment_number} (₹${amount})`, req.auth?.userId ?? null],
+    );
     await client.query("update payments set status = 'Cancelled', notes = coalesce($2, notes || ' — Cancelled') where id = $1", [payment.id, null]);
     await client.query("insert into activity_logs (user_id, module, action, record_id, record_type, new_value, remarks) values ($1, 'Accounts', 'Cancelled Payment', $2, 'Payment', $3, $4)", [req.auth?.userId ?? null, payment.id, JSON.stringify({ paymentNumber: payment.payment_number, amount }), `Payment ${payment.payment_number} of ₹${amount} cancelled`]);
     await client.query("commit");
@@ -436,7 +481,7 @@ accountsRouter.post("/api/payments/:id/cancel", authenticate, requirePermission(
 
 // ---------- Purchase System (financial view, accounts.purchase.view) ----------
 
-accountsRouter.get("/api/accounts/purchase-system", authenticate, requirePermission("accounts.purchase.view"), async (req, res, next) => {
+accountsRouter.get("/api/accounts/purchase-system", authenticate, requireScope("accounts.purchase.view"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const q = req.query.q ? String(req.query.q).trim() : null;
@@ -467,7 +512,7 @@ accountsRouter.get("/api/accounts/purchase-system", authenticate, requirePermiss
   } catch (error) { next(error); }
 });
 
-accountsRouter.get("/api/accounts/purchase-system/:id", authenticate, requirePermission("accounts.purchase.view"), async (req, res, next) => {
+accountsRouter.get("/api/accounts/purchase-system/:id", authenticate, requireScope("accounts.purchase.view"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const invoiceResult = await pool.query(
@@ -485,7 +530,7 @@ accountsRouter.get("/api/accounts/purchase-system/:id", authenticate, requirePer
 
 // ---------- Ledger ----------
 
-accountsRouter.get("/api/accounts/ledger", authenticate, requirePermission("accounts.ledger.view"), async (req, res, next) => {
+accountsRouter.get("/api/accounts/ledger", authenticate, requireScope("accounts.ledger.view"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const q = req.query.q ? String(req.query.q).trim() : null;
@@ -496,6 +541,7 @@ accountsRouter.get("/api/accounts/ledger", authenticate, requirePermission("acco
     const conditions: string[] = [];
     const params: unknown[] = [];
 
+    const { debitCase, creditCase } = paymentLedgerCaseSql();
     const withClause = `
       with combined as (
         select i.id as source_id, 'Sales Invoice' as tx_type, i.invoice_number as tx_number, i.invoice_date as entry_date,
@@ -504,8 +550,7 @@ accountsRouter.get("/api/accounts/ledger", authenticate, requirePermission("acco
         from invoices i where i.status in ('Paid', 'Partially Paid', 'Unpaid')
         union all
         select p.id, p.payment_type, p.payment_number, p.payment_date, p.party_name, p.reference,
-          case when p.direction = 'Outgoing' then p.amount::float8 else 0 end,
-          case when p.direction = 'Incoming' then p.amount::float8 else 0 end,
+          ${debitCase}, ${creditCase},
           p.notes, p.created_at
         from payments p where p.status = 'Completed' and p.payment_type != 'Expense Payment'
         union all
@@ -521,7 +566,7 @@ accountsRouter.get("/api/accounts/ledger", authenticate, requirePermission("acco
           'Purchase return from ' || coalesce(s.name, 'Supplier'), r.created_at
         from purchase_returns r left join suppliers s on s.id = r.supplier_id where r.status = 'Approved'
         union all
-        select r.id, 'Sales Return', r.return_number, r.return_date, r.customer_name, r.return_number, r.grand_total::float8, 0,
+        select r.id, 'Sales Return', r.return_number, r.return_date, r.customer_name, r.return_number, 0, r.grand_total::float8,
           'Sales return for ' || coalesce(r.customer_name, 'Customer'), r.created_at
         from sales_returns r where r.status = 'Processed'
       )

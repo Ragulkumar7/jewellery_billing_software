@@ -4,6 +4,7 @@ import { TrendingUp, ShoppingBag, Wallet, Receipt, Users, Package, Download, Arr
 import { api } from '@/lib/api';
 import { inr } from '@/lib/currency';
 import { Panel, EmptyState } from '@/components/ui';
+import { downloadCsv } from '@/lib/report-utils';
 
 type BusinessReportResponse = {
   period: { from: string; to: string; previous: { from: string; to: string } };
@@ -132,7 +133,7 @@ export default function BusinessReport({ permissions }: { permissions: string[] 
           <input type="date" value={toDate} onChange={(e) => setToDate(e.target.value)} className="h-8 rounded-md border border-slate-200 px-2 text-[10px] outline-none" />
         </>}
         <button onClick={load} className="ml-auto flex h-8 items-center gap-1.5 rounded-md border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"><Download size={14} /> Generate</button>
-        {can('reports.business.export') && <button className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"><Download size={14} /> Export Report</button>}
+        {can('reports.business.export') && <button onClick={() => downloadCsv('business-report.csv', ['Metric', 'Current', 'Previous', 'Change %'], data.comparison.map((c) => [c.metric, c.current, c.previous, `${c.changePct}%`] as (string | number)[]))} className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"><Download size={14} /> Export Report</button>}
       </div>
 
       <div className="grid grid-cols-2 gap-2 md:grid-cols-4 xl:grid-cols-8">

@@ -159,7 +159,7 @@ router.post('/api/silver-rate/publish', authenticate, requireScope('silver_rate.
   // transaction, so this runs best-effort after the local persistence commits.
   if (env.SHOPIFY_STORE_DOMAIN && env.SHOPIFY_ADMIN_ACCESS_TOKEN) {
     try {
-      const shopify = await syncProducts(createShopifyClient({ storeDomain: env.SHOPIFY_STORE_DOMAIN, accessToken: env.SHOPIFY_ADMIN_ACCESS_TOKEN, apiVersion: env.SHOPIFY_API_VERSION, ...(env.SHOPIFY_LOCATION_ID ? { locationId: env.SHOPIFY_LOCATION_ID } : {}) }), skus);
+      const shopify = await syncProducts(createShopifyClient({ storeDomain: env.SHOPIFY_STORE_DOMAIN, accessToken: env.SHOPIFY_ADMIN_ACCESS_TOKEN, apiVersion: env.SHOPIFY_API_VERSION, ...(env.SHOPIFY_LOCATION_ID ? { locationId: env.SHOPIFY_LOCATION_ID } : {}), ...(env.SHOPIFY_REQUEST_TIMEOUT_MS ? { timeoutMs: env.SHOPIFY_REQUEST_TIMEOUT_MS } : {}) }), skus);
       return res.json({ success: true, data: { rate, affected, ...shopify } });
     } catch (error) {
       return res.json({ success: true, data: { rate, affected, shopifyError: error instanceof Error ? error.message : 'Shopify sync failed' } });

@@ -1,27 +1,16 @@
 import { Router, type Router as RouterType } from "express";
 import { z } from "zod";
 import { pool } from "../db/pool.js";
-import { authenticate, requirePermission, type AuthenticatedRequest } from "../middleware/authorization.js";
+import { authenticate, requireScope, scopeFilter, type AuthenticatedRequest } from "../middleware/authorization.js";
+import { badRequest, conflict, notFound } from "../middleware/http-error.js";
+import { patchEntries } from "../utils/patch-entries.js";
+import { computePurchaseTotals, derivePaymentStatus, round2 } from "../services/finance.js";
 
 export const purchasesRouter: RouterType = Router();
-
-function round2(n: number): number {
-  return Math.round((n + Number.EPSILON) * 100) / 100;
-}
 
 const actionPastTense: Record<string, string> = { Submit: "Submitted", Approve: "Approved", Cancel: "Cancelled" };
 function pastTense(action: string): string {
   return actionPastTense[action] ?? action.toLowerCase() + "ed";
-}
-
-function computePurchaseTotals(lines: { lineTotal: number; gstRate: number }[], discount: number) {
-  const subtotal = round2(lines.reduce((s, l) => s + l.lineTotal, 0));
-  const safeDiscount = round2(Math.min(Math.max(0, discount), subtotal));
-  const gstAmount = round2(lines.reduce((s, l) => s + round2(l.lineTotal * (l.gstRate / 100)), 0));
-  const beforeRound = subtotal - safeDiscount + gstAmount;
-  const grandTotal = Math.round(beforeRound);
-  const roundOff = round2(grandTotal - beforeRound);
-  return { subtotal, discount: safeDiscount, gstAmount, roundOff, grandTotal };
 }
 
 async function getSupplier(client: { query(text: string, values?: unknown[]): Promise<{ rows: any[] }> }, id: string) {
@@ -31,7 +20,7 @@ async function getSupplier(client: { query(text: string, values?: unknown[]): Pr
 
 // ---------- Suppliers ----------
 
-purchasesRouter.get("/api/suppliers", authenticate, requirePermission("purchase.supplier.view"), async (req, res, next) => {
+purchasesRouter.get("/api/suppliers", authenticate, requireScope("purchase.supplier.view"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const q = req.query.q ? String(req.query.q).trim() : null;
@@ -72,7 +61,7 @@ const supplierSchema = z.object({
   status: z.enum(["Active", "Inactive"]).default("Active"),
 });
 
-purchasesRouter.post("/api/suppliers", authenticate, requirePermission("purchase.supplier.create"), async (req: AuthenticatedRequest, res, next) => {
+purchasesRouter.post("/api/suppliers", authenticate, requireScope("purchase.supplier.create"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = supplierSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid supplier payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -88,7 +77,7 @@ purchasesRouter.post("/api/suppliers", authenticate, requirePermission("purchase
   } catch (error) { next(error); }
 });
 
-purchasesRouter.get("/api/suppliers/:id", authenticate, requirePermission("purchase.supplier.view"), async (req, res, next) => {
+purchasesRouter.get("/api/suppliers/:id", authenticate, requireScope("purchase.supplier.view"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const supplierResult = await pool.query("select s.*, s.outstanding_balance::float8 as outstanding_balance, s.total_purchases::float8 as total_purchases, s.credit_limit::float8 as credit_limit from suppliers s where s.id = $1", [req.params.id]);
@@ -105,12 +94,12 @@ purchasesRouter.get("/api/suppliers/:id", authenticate, requirePermission("purch
   } catch (error) { next(error); }
 });
 
-purchasesRouter.put("/api/suppliers/:id", authenticate, requirePermission("purchase.supplier.edit"), async (req: AuthenticatedRequest, res, next) => {
+purchasesRouter.put("/api/suppliers/:id", authenticate, requireScope("purchase.supplier.edit"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = supplierSchema.partial().safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid supplier payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   const fields = parsed.data;
-  const entries = Object.entries(fields).filter(([, v]) => v !== undefined);
+  const entries = patchEntries(req.body, fields);
   if (!entries.length) return res.status(400).json({ success: false, message: "No fields supplied" });
   try {
     const sets = entries.map(([k], i) => `${k === "company_name" ? "company_name" : k} = $${i + 2}`);
@@ -122,7 +111,7 @@ purchasesRouter.put("/api/suppliers/:id", authenticate, requirePermission("purch
   } catch (error) { next(error); }
 });
 
-purchasesRouter.post("/api/suppliers/:id/status", authenticate, requirePermission("purchase.supplier.deactivate"), async (req: AuthenticatedRequest, res, next) => {
+purchasesRouter.post("/api/suppliers/:id/status", authenticate, requireScope("purchase.supplier.deactivate"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = z.object({ status: z.enum(["Active", "Inactive"]) }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid status", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -136,7 +125,7 @@ purchasesRouter.post("/api/suppliers/:id/status", authenticate, requirePermissio
 
 // ---------- Purchase Orders ----------
 
-purchasesRouter.get("/api/purchase-orders", authenticate, requirePermission("purchase.order.view"), async (req, res, next) => {
+purchasesRouter.get("/api/purchase-orders", authenticate, requireScope("purchase.order.view", "o.created_by"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const q = req.query.q ? String(req.query.q).trim() : null;
@@ -147,6 +136,8 @@ purchasesRouter.get("/api/purchase-orders", authenticate, requirePermission("pur
     const limit = Math.min(100, Math.max(1, Number(req.query.limit || 50)));
     const conditions: string[] = [];
     const params: unknown[] = [];
+    const ownerFilter = scopeFilter(req, "purchase.order.view", "o.created_by", params);
+    if (ownerFilter) conditions.push(ownerFilter);
     if (status) { params.push(status); conditions.push(`o.status = $${params.length}`); }
     if (supplierId) { params.push(supplierId); conditions.push(`o.supplier_id = $${params.length}`); }
     if (from) { params.push(from); conditions.push(`o.po_date >= $${params.length}`); }
@@ -179,7 +170,7 @@ const poCreateSchema = z.object({
   lines: z.array(poLineSchema).min(1),
 });
 
-purchasesRouter.post("/api/purchase-orders", authenticate, requirePermission("purchase.order.create"), async (req: AuthenticatedRequest, res, next) => {
+purchasesRouter.post("/api/purchase-orders", authenticate, requireScope("purchase.order.create"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = poCreateSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid purchase order payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -188,13 +179,13 @@ purchasesRouter.post("/api/purchase-orders", authenticate, requirePermission("pu
   try {
     await client.query("begin");
     const supplier = await getSupplier(client, input.supplierId);
-    if (!supplier) throw new Error("Supplier not found");
-    if (supplier.status !== "Active") throw new Error(`Supplier ${supplier.name} is inactive`);
+    if (!supplier) throw notFound("Supplier not found");
+    if (supplier.status !== "Active") throw badRequest(`Supplier ${supplier.name} is inactive`);
     const priced: { product: any; quantity: number; unitCost: number; lineTotal: number }[] = [];
     for (const line of input.lines) {
       const { rows } = await client.query("select * from products where id = $1", [line.productId]);
       const product = rows[0];
-      if (!product) throw new Error(`Product ${line.productId} not found`);
+      if (!product) throw notFound(`Product ${line.productId} not found`);
       const unitCost = round2(line.unitCost);
       priced.push({ product, quantity: line.quantity, unitCost, lineTotal: round2(unitCost * line.quantity) });
     }
@@ -224,12 +215,15 @@ purchasesRouter.post("/api/purchase-orders", authenticate, requirePermission("pu
   }
 });
 
-purchasesRouter.get("/api/purchase-orders/:id", authenticate, requirePermission("purchase.order.view"), async (req, res, next) => {
+purchasesRouter.get("/api/purchase-orders/:id", authenticate, requireScope("purchase.order.view", "o.created_by"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
+    const params: unknown[] = [req.params.id];
+    const ownerFilter = scopeFilter(req, "purchase.order.view", "o.created_by", params);
     const orderResult = await pool.query(
-      `select o.*, o.grand_total::float8 as grand_total, o.subtotal::float8 as subtotal, o.discount::float8 as discount, o.gst_amount::float8 as gst_amount, o.round_off::float8 as round_off, s.name as supplier_name, s.mobile as supplier_mobile, s.address as supplier_address, s.gst_number as supplier_gst
-       from purchase_orders o left join suppliers s on s.id = o.supplier_id where o.id = $1`, [req.params.id],
+      `select o.*, o.grand_total::float8 as grand_total, o.subtotal::float8 as subtotal, o.discount::float8 as discount, o.gst_amount::float8 as gst_amount, o.round_off::float8 as round_off,
+        s.name as supplier_name, s.mobile as supplier_mobile, s.email as supplier_email
+       from purchase_orders o left join suppliers s on s.id = o.supplier_id where o.id = $1${ownerFilter ? ` and ${ownerFilter}` : ""}`, params,
     );
     const order = orderResult.rows[0];
     if (!order) return res.status(404).json({ success: false, message: "Purchase order not found" });
@@ -249,7 +243,7 @@ purchasesRouter.get("/api/purchase-orders/:id", authenticate, requirePermission(
 
 const poStatusSchema = z.object({ action: z.enum(["Submit", "Approve", "Cancel"]), reason: z.string().max(1000).optional().nullable() });
 
-purchasesRouter.post("/api/purchase-orders/:id/status", authenticate, requirePermission("purchase.order.view"), async (req: AuthenticatedRequest, res, next) => {
+purchasesRouter.post("/api/purchase-orders/:id/status", authenticate, requireScope("purchase.order.view", "created_by"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = poStatusSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid order action", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -259,13 +253,15 @@ purchasesRouter.post("/api/purchase-orders/:id/status", authenticate, requirePer
   const client = await pool.connect();
   try {
     await client.query("begin");
-    const orderResult = await client.query("select * from purchase_orders where id = $1 for update", [req.params.id]);
+    const orderParams: unknown[] = [req.params.id];
+    const orderOwnerFilter = scopeFilter(req, "purchase.order.view", "created_by", orderParams);
+    const orderResult = await client.query(`select * from purchase_orders where id = $1${orderOwnerFilter ? ` and ${orderOwnerFilter}` : ""} for update`, orderParams);
     const order = orderResult.rows[0];
-    if (!order) throw new Error("Purchase order not found");
+    if (!order) throw notFound("Purchase order not found");
     const next = action === "Submit" ? "Submitted" : action === "Approve" ? "Approved" : "Cancelled";
-    if (action === "Approve" && !["Draft", "Submitted"].includes(order.status)) throw new Error(`Only draft or submitted orders can be approved (current: ${order.status})`);
-    if (action === "Submit" && order.status !== "Draft") throw new Error(`Only draft orders can be submitted (current: ${order.status})`);
-    if (action === "Cancel" && ["Fully Received", "Closed", "Cancelled"].includes(order.status)) throw new Error(`Order cannot be cancelled (current: ${order.status})`);
+    if (action === "Approve" && !["Draft", "Submitted"].includes(order.status)) throw conflict(`Only draft or submitted orders can be approved (current: ${order.status})`);
+    if (action === "Submit" && order.status !== "Draft") throw conflict(`Only draft orders can be submitted (current: ${order.status})`);
+    if (action === "Cancel" && ["Fully Received", "Closed", "Cancelled"].includes(order.status)) throw conflict(`Order cannot be cancelled (current: ${order.status})`);
     const updated = await client.query(
       `update purchase_orders set status = $2,
         ${action === "Submit" ? "submitted_at = now(), submitted_by = $3" : action === "Approve" ? "approved_at = now(), approved_by = $3" : "cancelled_at = now(), cancelled_by = $3"},
@@ -285,7 +281,7 @@ purchasesRouter.post("/api/purchase-orders/:id/status", authenticate, requirePer
 
 // ---------- GRN / Stock Receive ----------
 
-purchasesRouter.get("/api/grns", authenticate, requirePermission("purchase.grn.view"), async (req, res, next) => {
+purchasesRouter.get("/api/grns", authenticate, requireScope("purchase.grn.view", "g.created_by"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const q = req.query.q ? String(req.query.q).trim() : null;
@@ -294,6 +290,8 @@ purchasesRouter.get("/api/grns", authenticate, requirePermission("purchase.grn.v
     const limit = Math.min(100, Math.max(1, Number(req.query.limit || 50)));
     const conditions: string[] = [];
     const params: unknown[] = [];
+    const ownerFilter = scopeFilter(req, "purchase.grn.view", "g.created_by", params);
+    if (ownerFilter) conditions.push(ownerFilter);
     if (status) { params.push(status); conditions.push(`g.status = $${params.length}`); }
     if (supplierId) { params.push(supplierId); conditions.push(`g.supplier_id = $${params.length}`); }
     if (q) {
@@ -316,7 +314,7 @@ purchasesRouter.get("/api/grns", authenticate, requirePermission("purchase.grn.v
 const grnItemSchema = z.object({ poItemId: z.string().uuid(), receivedQty: z.number().nonnegative(), grossWeight: z.number().nonnegative().optional(), netWeight: z.number().nonnegative().optional(), stoneWeight: z.number().nonnegative().optional() });
 const grnCreateSchema = z.object({ poId: z.string().uuid(), grnDate: z.string().date().optional(), notes: z.string().max(1000).optional().nullable(), items: z.array(grnItemSchema).min(1) });
 
-purchasesRouter.post("/api/grns", authenticate, requirePermission("purchase.grn.create"), async (req: AuthenticatedRequest, res, next) => {
+purchasesRouter.post("/api/grns", authenticate, requireScope("purchase.grn.create"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = grnCreateSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid GRN payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -326,8 +324,8 @@ purchasesRouter.post("/api/grns", authenticate, requirePermission("purchase.grn.
     await client.query("begin");
     const orderResult = await client.query("select * from purchase_orders where id = $1 for update", [input.poId]);
     const order = orderResult.rows[0];
-    if (!order) throw new Error("Purchase order not found");
-    if (!["Approved", "Ordered", "Partially Received"].includes(order.status)) throw new Error(`Only approved orders can receive stock (current: ${order.status})`);
+    if (!order) throw notFound("Purchase order not found");
+    if (!["Approved", "Ordered", "Partially Received"].includes(order.status)) throw conflict(`Only approved orders can receive stock (current: ${order.status})`);
     const grnResult = await client.query(
       `insert into grns (po_id, supplier_id, status, grn_date, notes, created_by) values ($1, $2, 'Draft', $3, $4, $5) returning *`,
       [order.id, order.supplier_id, input.grnDate ?? new Date().toISOString().slice(0, 10), input.notes ?? null, req.auth?.userId ?? null],
@@ -336,7 +334,7 @@ purchasesRouter.post("/api/grns", authenticate, requirePermission("purchase.grn.
     for (const item of input.items) {
       const poItemResult = await client.query("select * from po_items where id = $1 and po_id = $2", [item.poItemId, order.id]);
       const poItem = poItemResult.rows[0];
-      if (!poItem) throw new Error("Order line item not found");
+      if (!poItem) throw notFound("Order line item not found");
       await client.query(
         `insert into grn_items (grn_id, po_item_id, product_id, sku, name, purity, unit, expected_qty, received_qty, gross_weight, net_weight, stone_weight)
          values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
@@ -354,11 +352,13 @@ purchasesRouter.post("/api/grns", authenticate, requirePermission("purchase.grn.
   }
 });
 
-purchasesRouter.get("/api/grns/:id", authenticate, requirePermission("purchase.grn.view"), async (req, res, next) => {
+purchasesRouter.get("/api/grns/:id", authenticate, requireScope("purchase.grn.view", "g.created_by"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
+    const grnParams: unknown[] = [req.params.id];
+    const grnOwnerFilter = scopeFilter(req, "purchase.grn.view", "g.created_by", grnParams);
     const grnResult = await pool.query(
-      `select g.*, s.name as supplier_name, o.po_number from grns g left join suppliers s on s.id = g.supplier_id left join purchase_orders o on o.id = g.po_id where g.id = $1`, [req.params.id],
+      `select g.*, s.name as supplier_name, o.po_number from grns g left join suppliers s on s.id = g.supplier_id left join purchase_orders o on o.id = g.po_id where g.id = $1${grnOwnerFilter ? ` and ${grnOwnerFilter}` : ""}`, grnParams,
     );
     const grn = grnResult.rows[0];
     if (!grn) return res.status(404).json({ success: false, message: "GRN not found" });
@@ -368,15 +368,17 @@ purchasesRouter.get("/api/grns/:id", authenticate, requirePermission("purchase.g
 });
 
 // Approve GRN → atomic: increase stock, record stock movement, update PO receipt status.
-purchasesRouter.post("/api/grns/:id/approve", authenticate, requirePermission("purchase.grn.approve"), async (req: AuthenticatedRequest, res, next) => {
+purchasesRouter.post("/api/grns/:id/approve", authenticate, requireScope("purchase.grn.approve", "created_by"), async (req: AuthenticatedRequest, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   const client = await pool.connect();
   try {
     await client.query("begin");
-    const grnResult = await client.query("select * from grns where id = $1 for update", [req.params.id]);
+    const grnParams: unknown[] = [req.params.id];
+    const grnOwnerFilter = scopeFilter(req, "purchase.grn.approve", "created_by", grnParams);
+    const grnResult = await client.query(`select * from grns where id = $1${grnOwnerFilter ? ` and ${grnOwnerFilter}` : ""} for update`, grnParams);
     const grn = grnResult.rows[0];
-    if (!grn) throw new Error("GRN not found");
-    if (grn.status !== "Draft") throw new Error(`Only draft GRNs can be approved (current: ${grn.status})`);
+    if (!grn) throw notFound("GRN not found");
+    if (grn.status !== "Draft") throw conflict(`Only draft GRNs can be approved (current: ${grn.status})`);
     const itemsResult = await client.query("select * from grn_items where grn_id = $1", [grn.id]);
     for (const item of itemsResult.rows) {
       if (item.product_id) {
@@ -409,7 +411,7 @@ purchasesRouter.post("/api/grns/:id/approve", authenticate, requirePermission("p
 
 // ---------- Purchase Invoices ----------
 
-purchasesRouter.get("/api/purchase-invoices", authenticate, requirePermission("purchase.invoice.view"), async (req, res, next) => {
+purchasesRouter.get("/api/purchase-invoices", authenticate, requireScope("purchase.invoice.view", "i.created_by"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const q = req.query.q ? String(req.query.q).trim() : null;
@@ -421,6 +423,8 @@ purchasesRouter.get("/api/purchase-invoices", authenticate, requirePermission("p
     const limit = Math.min(100, Math.max(1, Number(req.query.limit || 50)));
     const conditions: string[] = [];
     const params: unknown[] = [];
+    const ownerFilter = scopeFilter(req, "purchase.invoice.view", "i.created_by", params);
+    if (ownerFilter) conditions.push(ownerFilter);
     if (status) { params.push(status); conditions.push(`i.status = $${params.length}`); }
     if (payment) { params.push(payment); conditions.push(`i.payment_status = $${params.length}`); }
     if (supplierId) { params.push(supplierId); conditions.push(`i.supplier_id = $${params.length}`); }
@@ -456,7 +460,7 @@ const piCreateSchema = z.object({
   lines: z.array(piLineSchema).min(1),
 });
 
-purchasesRouter.post("/api/purchase-invoices", authenticate, requirePermission("purchase.invoice.create"), async (req: AuthenticatedRequest, res, next) => {
+purchasesRouter.post("/api/purchase-invoices", authenticate, requireScope("purchase.invoice.create"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = piCreateSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid purchase invoice payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -465,12 +469,12 @@ purchasesRouter.post("/api/purchase-invoices", authenticate, requirePermission("
   try {
     await client.query("begin");
     const supplier = await getSupplier(client, input.supplierId);
-    if (!supplier) throw new Error("Supplier not found");
+    if (!supplier) throw notFound("Supplier not found");
     const priced: { product: any; quantity: number; unitCost: number; lineTotal: number; gstRate: number }[] = [];
     for (const line of input.lines) {
       const { rows } = await client.query("select * from products where id = $1", [line.productId]);
       const product = rows[0];
-      if (!product) throw new Error(`Product ${line.productId} not found`);
+      if (!product) throw notFound(`Product ${line.productId} not found`);
       const unitCost = round2(line.unitCost);
       const gstRate = line.gstRate ?? Number(product.gst_rate);
       priced.push({ product, quantity: line.quantity, unitCost, lineTotal: round2(unitCost * line.quantity), gstRate });
@@ -506,13 +510,15 @@ purchasesRouter.post("/api/purchase-invoices", authenticate, requirePermission("
   }
 });
 
-purchasesRouter.get("/api/purchase-invoices/:id", authenticate, requirePermission("purchase.invoice.view"), async (req, res, next) => {
+purchasesRouter.get("/api/purchase-invoices/:id", authenticate, requireScope("purchase.invoice.view", "i.created_by"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
+    const params: unknown[] = [req.params.id];
+    const ownerFilter = scopeFilter(req, "purchase.invoice.view", "i.created_by", params);
     const invoiceResult = await pool.query(
       `select i.*, i.grand_total::float8 as grand_total, i.amount_paid::float8 as amount_paid, i.outstanding_balance::float8 as outstanding_balance, i.subtotal::float8 as subtotal, i.gst_amount::float8 as gst_amount, i.round_off::float8 as round_off,
         s.name as supplier_name, s.mobile as supplier_mobile, s.gst_number as supplier_gst, o.po_number, g.grn_number
-       from purchase_invoices i left join suppliers s on s.id = i.supplier_id left join purchase_orders o on o.id = i.po_id left join grns g on g.id = i.grn_id where i.id = $1`, [req.params.id],
+       from purchase_invoices i left join suppliers s on s.id = i.supplier_id left join purchase_orders o on o.id = i.po_id left join grns g on g.id = i.grn_id where i.id = $1${ownerFilter ? ` and ${ownerFilter}` : ""}`, params,
     );
     const invoice = invoiceResult.rows[0];
     if (!invoice) return res.status(404).json({ success: false, message: "Purchase invoice not found" });
@@ -524,7 +530,7 @@ purchasesRouter.get("/api/purchase-invoices/:id", authenticate, requirePermissio
 
 const piStatusSchema = z.object({ action: z.enum(["Approve", "Cancel"]), reason: z.string().max(1000).optional().nullable() });
 
-purchasesRouter.post("/api/purchase-invoices/:id/status", authenticate, requirePermission("purchase.invoice.view"), async (req: AuthenticatedRequest, res, next) => {
+purchasesRouter.post("/api/purchase-invoices/:id/status", authenticate, requireScope("purchase.invoice.view", "created_by"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = piStatusSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid invoice action", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -534,11 +540,13 @@ purchasesRouter.post("/api/purchase-invoices/:id/status", authenticate, requireP
   const client = await pool.connect();
   try {
     await client.query("begin");
-    const invoiceResult = await client.query("select * from purchase_invoices where id = $1 for update", [req.params.id]);
+    const invoiceParams: unknown[] = [req.params.id];
+    const invoiceOwnerFilter = scopeFilter(req, "purchase.invoice.view", "created_by", invoiceParams);
+    const invoiceResult = await client.query(`select * from purchase_invoices where id = $1${invoiceOwnerFilter ? ` and ${invoiceOwnerFilter}` : ""} for update`, invoiceParams);
     const invoice = invoiceResult.rows[0];
-    if (!invoice) throw new Error("Purchase invoice not found");
-    if (action === "Approve" && invoice.status !== "Draft") throw new Error(`Only draft invoices can be approved (current: ${invoice.status})`);
-    if (action === "Cancel" && ["Approved", "Paid", "Partially Paid", "Cancelled"].includes(invoice.status)) throw new Error(`Invoice cannot be cancelled (current: ${invoice.status})`);
+    if (!invoice) throw notFound("Purchase invoice not found");
+    if (action === "Approve" && invoice.status !== "Draft") throw conflict(`Only draft invoices can be approved (current: ${invoice.status})`);
+    if (action === "Cancel" && ["Approved", "Paid", "Partially Paid", "Cancelled"].includes(invoice.status)) throw conflict(`Invoice cannot be cancelled (current: ${invoice.status})`);
     const nextStatus = action === "Approve" ? "Approved" : "Cancelled";
     const updated = await client.query(
       `update purchase_invoices set status = $2, ${action === "Approve" ? "approved_at = now(), approved_by = $3" : "cancelled_at = now(), cancelled_by = $3"}, updated_at = now() where id = $1 returning *`,
@@ -560,7 +568,7 @@ purchasesRouter.post("/api/purchase-invoices/:id/status", authenticate, requireP
 });
 
 // Record supplier payment against an approved invoice.
-purchasesRouter.post("/api/purchase-invoices/:id/payment", authenticate, requirePermission("accounts.payment.create"), async (req: AuthenticatedRequest, res, next) => {
+purchasesRouter.post("/api/purchase-invoices/:id/payment", authenticate, requireScope("accounts.payment.create", "created_by"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = z.object({ amount: z.number().positive(), method: z.string().min(1).default("Cash"), notes: z.string().max(500).optional().nullable() }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid payment payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -568,14 +576,16 @@ purchasesRouter.post("/api/purchase-invoices/:id/payment", authenticate, require
   const client = await pool.connect();
   try {
     await client.query("begin");
-    const invoiceResult = await client.query("select * from purchase_invoices where id = $1 for update", [req.params.id]);
+    const invoiceParams: unknown[] = [req.params.id];
+    const invoiceOwnerFilter = scopeFilter(req, "accounts.payment.create", "created_by", invoiceParams);
+    const invoiceResult = await client.query(`select * from purchase_invoices where id = $1${invoiceOwnerFilter ? ` and ${invoiceOwnerFilter}` : ""} for update`, invoiceParams);
     const invoice = invoiceResult.rows[0];
-    if (!invoice) throw new Error("Purchase invoice not found");
-    if (!["Approved", "Partially Paid", "Paid"].includes(invoice.status)) throw new Error(`Payments can only be recorded on approved invoices (current: ${invoice.status})`);
-    if (amount > Number(invoice.outstanding_balance) + 0.001) throw new Error(`Payment exceeds the outstanding balance of ${invoice.outstanding_balance}`);
+    if (!invoice) throw notFound("Purchase invoice not found");
+    if (!["Approved", "Partially Paid", "Paid"].includes(invoice.status)) throw conflict(`Payments can only be recorded on approved invoices (current: ${invoice.status})`);
+    if (amount > Number(invoice.outstanding_balance) + 0.001) throw badRequest(`Payment exceeds the outstanding balance of ${invoice.outstanding_balance}`);
     const newPaid = round2(Number(invoice.amount_paid) + amount);
     const newOutstanding = round2(Number(invoice.grand_total) - newPaid);
-    const newPaymentStatus = newOutstanding <= 0 ? "Paid" : "Partially Paid";
+    const newPaymentStatus = derivePaymentStatus(newOutstanding);
     const paymentResult = await client.query(
       "insert into payments (payment_number, direction, payment_type, party_name, party_id, reference, amount, payment_method, status, notes, created_by) values ('PAY-' || to_char(current_date, 'YYYY') || '-' || nextval('payment_number_seq'), 'Outgoing', 'Supplier Payment', $1, $2, $3, $4, $5, 'Completed', $6, $7) returning *",
       [invoice.supplier_name || (await getSupplier(client, invoice.supplier_id))?.name, invoice.supplier_id, invoice.pi_number, amount, method, notes ?? null, req.auth?.userId ?? null],
@@ -596,7 +606,7 @@ purchasesRouter.post("/api/purchase-invoices/:id/payment", authenticate, require
 
 // ---------- Purchase Returns ----------
 
-purchasesRouter.get("/api/purchase-returns", authenticate, requirePermission("purchase.return.view"), async (req, res, next) => {
+purchasesRouter.get("/api/purchase-returns", authenticate, requireScope("purchase.return.view", "r.created_by"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const q = req.query.q ? String(req.query.q).trim() : null;
@@ -604,6 +614,8 @@ purchasesRouter.get("/api/purchase-returns", authenticate, requirePermission("pu
     const limit = Math.min(100, Math.max(1, Number(req.query.limit || 50)));
     const conditions: string[] = [];
     const params: unknown[] = [];
+    const ownerFilter = scopeFilter(req, "purchase.return.view", "r.created_by", params);
+    if (ownerFilter) conditions.push(ownerFilter);
     if (status) { params.push(status); conditions.push(`r.status = $${params.length}`); }
     if (q) {
       params.push(`%${q}%`);
@@ -632,7 +644,7 @@ const prCreateSchema = z.object({
   items: z.array(prItemSchema).min(1),
 });
 
-purchasesRouter.post("/api/purchase-returns", authenticate, requirePermission("purchase.return.create"), async (req: AuthenticatedRequest, res, next) => {
+purchasesRouter.post("/api/purchase-returns", authenticate, requireScope("purchase.return.create"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = prCreateSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid return payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -642,8 +654,8 @@ purchasesRouter.post("/api/purchase-returns", authenticate, requirePermission("p
     await client.query("begin");
     const grnResult = await client.query("select * from grns where id = $1", [input.grnId]);
     const grn = grnResult.rows[0];
-    if (!grn) throw new Error("GRN not found");
-    if (grn.supplier_id !== input.supplierId) throw new Error("Supplier does not match the referenced GRN");
+    if (!grn) throw notFound("GRN not found");
+    if (grn.supplier_id !== input.supplierId) throw badRequest("Supplier does not match the referenced GRN");
     const returnResult = await client.query(
       `insert into purchase_returns (supplier_id, grn_id, invoice_id, status, return_date, reason, remarks, created_by)
        values ($1,$2,$3,'Draft',$4,$5,$6,$7) returning *`,
@@ -654,7 +666,7 @@ purchasesRouter.post("/api/purchase-returns", authenticate, requirePermission("p
     for (const item of input.items) {
       const { rows } = await client.query("select * from products where id = $1", [item.productId]);
       const product = rows[0];
-      if (!product) throw new Error(`Product ${item.productId} not found`);
+      if (!product) throw notFound(`Product ${item.productId} not found`);
       const lineTotal = round2(item.unitCost * item.quantity);
       grand += lineTotal;
       await client.query(
@@ -676,12 +688,14 @@ purchasesRouter.post("/api/purchase-returns", authenticate, requirePermission("p
   }
 });
 
-purchasesRouter.get("/api/purchase-returns/:id", authenticate, requirePermission("purchase.return.view"), async (req, res, next) => {
+purchasesRouter.get("/api/purchase-returns/:id", authenticate, requireScope("purchase.return.view", "r.created_by"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
+    const params: unknown[] = [req.params.id];
+    const ownerFilter = scopeFilter(req, "purchase.return.view", "r.created_by", params);
     const returnResult = await pool.query(
-      `select r.*, r.grand_total::float8 as grand_total, s.name as supplier_name, g.grn_number, i.pi_number
-       from purchase_returns r left join suppliers s on s.id = r.supplier_id left join grns g on g.id = r.grn_id left join purchase_invoices i on i.id = r.invoice_id where r.id = $1`, [req.params.id],
+      `select r.*, r.grand_total::float8 as grand_total, s.name as supplier_name, s.mobile as supplier_mobile, g.grn_number, i.pi_number
+       from purchase_returns r left join suppliers s on s.id = r.supplier_id left join grns g on g.id = r.grn_id left join purchase_invoices i on i.id = r.invoice_id where r.id = $1${ownerFilter ? ` and ${ownerFilter}` : ""}`, params,
     );
     const ret = returnResult.rows[0];
     if (!ret) return res.status(404).json({ success: false, message: "Purchase return not found" });
@@ -691,20 +705,22 @@ purchasesRouter.get("/api/purchase-returns/:id", authenticate, requirePermission
 });
 
 // Approve return → atomic: decrease stock, stock movement, supplier adjustment.
-purchasesRouter.post("/api/purchase-returns/:id/status", authenticate, requirePermission("purchase.return.view"), async (req: AuthenticatedRequest, res, next) => {
+purchasesRouter.post("/api/purchase-returns/:id/status", authenticate, requireScope("purchase.return.view", "created_by"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = z.object({ action: z.enum(["Approve", "Cancel"]), reason: z.string().max(500).optional() }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid return action", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   const { action, reason } = parsed.data;
-  const perm = action === "Approve" ? "purchase.return.approve" : "purchase.order.cancel";
+  const perm = action === "Approve" ? "purchase.return.approve" : "purchase.return.cancel";
   if (!(req.auth?.permissions.has("*") || req.auth?.permissions.has(perm))) return res.status(403).json({ success: false, message: `Missing permission: ${perm}` });
   const client = await pool.connect();
   try {
     await client.query("begin");
-    const returnResult = await client.query("select * from purchase_returns where id = $1 for update", [req.params.id]);
+    const returnParams: unknown[] = [req.params.id];
+    const returnOwnerFilter = scopeFilter(req, "purchase.return.view", "created_by", returnParams);
+    const returnResult = await client.query(`select * from purchase_returns where id = $1${returnOwnerFilter ? ` and ${returnOwnerFilter}` : ""} for update`, returnParams);
     const ret = returnResult.rows[0];
-    if (!ret) throw new Error("Purchase return not found");
-    if (action === "Approve" && ret.status !== "Draft") throw new Error(`Only draft returns can be approved (current: ${ret.status})`);
+    if (!ret) throw notFound("Purchase return not found");
+    if (action === "Approve" && ret.status !== "Draft") throw conflict(`Only draft returns can be approved (current: ${ret.status})`);
     const nextStatus = action === "Approve" ? "Approved" : "Cancelled";
     if (action === "Approve") {
       const itemsResult = await client.query("select * from pr_items where return_id = $1", [ret.id]);
@@ -730,7 +746,7 @@ purchasesRouter.post("/api/purchase-returns/:id/status", authenticate, requirePe
 });
 
 // Purchases summary for the module's top stat strip.
-purchasesRouter.get("/api/purchases/summary", authenticate, requirePermission("purchase.order.view"), async (_req, res, next) => {
+purchasesRouter.get("/api/purchases/summary", authenticate, requireScope("purchase.order.view"), async (_req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const { rows } = await pool.query(`

@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo } from 'react';
 import {
-  Bell, Boxes, CalendarDays, Check, ChevronDown, ChevronLeft, ClipboardList,
+  Bell, Boxes, CalendarDays, Check, ChevronDown, ChevronLeft, ClipboardList, Eye, EyeOff,
   CreditCard, FileBarChart, FileText, Gem, History, LayoutDashboard, Menu, Package, PanelLeft,
   Receipt, RefreshCw, Search, Settings, ShieldCheck, Sparkles, TrendingUp, Users, Wallet,
 } from 'lucide-react';
@@ -183,6 +183,22 @@ function App() {
   const { currentRate: rate, status: rateStatus, refreshRate } = useSilverRate();
   const [currentUser, setCurrentUser] = useState<ApiUser | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
+
+  const searchResults = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return [] as NavGroup['items'];
+    return groups.flatMap((g) => g.items).filter((it) => it.label.toLowerCase().includes(q));
+  }, [searchQuery]);
+
+  const navigateTo = (label: string) => {
+    const group = groups.find((g) => g.items.some((it) => it.label === label));
+    if (group) setOpen((prev) => ({ ...prev, [group.title]: true }));
+    setActive(label);
+    setSearchQuery('');
+    setSearchOpen(false);
+  };
 
   useEffect(() => {
     if (!getToken()) { setAuthLoading(false); return; }
@@ -225,7 +241,7 @@ function App() {
       case 'Inventory Reports': return <InventoryReport permissions={currentUser?.permissions || []} onNavigate={navigate} />;
        case 'Users & Roles': return <UserRoles permissions={currentUser?.permissions || []} />;
       case 'Settings': return <SettingsView permissions={currentUser?.permissions || []} />;
-      case 'Notifications': return <NotificationsView userId={currentUser?.id} />;
+      case 'Notifications': return <NotificationsView />;
       case 'Activity Log': return <ActivityLogView />;
       case 'Dashboard': return <Dashboard onNavigate={navigate} from={range.from} to={range.to} showComparison={rangeKey !== 'all'} />;
       default: return <ComingSoon title={active} />;
@@ -241,9 +257,9 @@ function App() {
       <nav className="h-[calc(100vh-72px)] overflow-y-auto px-3 py-4">{groups.map((group) => <div key={group.title} className="mb-4"><button onClick={() => toggle(group.title)} className="mb-1.5 flex w-full items-center justify-between rounded-md px-2 py-1 text-[10px] font-bold uppercase tracking-[.14em] text-slate-500 transition hover:text-slate-700">{group.title}<ChevronDown size={14} className={`transition-transform ${open[group.title] ? '' : '-rotate-90'}`}/></button>{open[group.title] && <div className="space-y-0.5">{group.items.map(({label, icon: Icon}) => <button key={label} onClick={() => setActive(label)} className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-[11px] font-medium transition ${active === label ? 'bg-[#f0e7ff] font-bold text-[#5419b5]' : 'text-slate-600 hover:bg-slate-50'}`}><Icon size={14}/>{label}{!implemented.has(label) && <span className="ml-auto rounded bg-slate-100 px-1.5 py-0.5 text-[7px] font-bold text-slate-400">soon</span>}</button>)}</div>}</div>)}<button onClick={async () => { await logout(); setCurrentUser(null); }} className="mt-2 flex w-full items-center gap-2.5 border-t border-slate-100 px-2.5 pt-3 text-[11px] font-medium text-slate-600 transition hover:text-slate-900"><PanelLeft size={14}/> Logout</button></nav>
     </aside>
     <main className={`min-h-screen transition-[margin] duration-300 ${sidebar ? 'ml-[232px]' : 'ml-0'}`}>
-      <header className="flex h-[72px] items-center justify-between gap-4 border-b border-slate-100 bg-white px-5 md:px-6"><div className="flex min-w-0 items-center gap-4"><button onClick={() => setSidebar(!sidebar)} className="grid h-8 w-8 shrink-0 place-items-center rounded-full border border-slate-200 text-slate-500 hover:bg-slate-50">{sidebar ? <ChevronLeft size={16}/> : <Menu size={17}/>}</button><div className="flex h-10 w-[280px] items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 text-slate-500 transition focus-within:border-[#cab4f3] focus-within:bg-white sm:w-[360px] xl:w-[420px]"><Search size={15}/><input className="w-full bg-transparent text-[13px] outline-none placeholder:text-slate-400" placeholder="Search menu, customers, products..."/></div></div><div className="flex shrink-0 items-center gap-4 text-[10px] sm:gap-5"><div className="hidden text-right sm:block"><p className="text-[9px] font-bold uppercase tracking-wider text-slate-400">92.5 Silver</p>{rateStatus === 'ready'
+      <header className="flex h-[72px] items-center justify-between gap-4 border-b border-slate-100 bg-white px-5 md:px-6"><div className="flex min-w-0 items-center gap-4"><button onClick={() => setSidebar(!sidebar)} className="grid h-8 w-8 shrink-0 place-items-center rounded-full border border-slate-200 text-slate-500 hover:bg-slate-50">{sidebar ? <ChevronLeft size={16}/> : <Menu size={17}/>}</button><div className="relative w-[280px] sm:w-[360px] xl:w-[420px]"><div className="flex h-10 items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 text-slate-500 transition focus-within:border-[#cab4f3] focus-within:bg-white"><Search size={15}/><input value={searchQuery} onChange={(e) => { setSearchQuery(e.target.value); setSearchOpen(true); }} onFocus={() => setSearchOpen(true)} onBlur={() => setTimeout(() => setSearchOpen(false), 150)} onKeyDown={(e) => { if (e.key === 'Enter' && searchResults[0]) navigateTo(searchResults[0].label); if (e.key === 'Escape') setSearchQuery(''); }} className="w-full bg-transparent text-[13px] outline-none placeholder:text-slate-400" placeholder="Search menu, customers, products..."/></div>{searchOpen && searchResults.length > 0 && <div className="absolute left-0 top-11 z-40 w-full overflow-hidden rounded-lg border border-slate-100 bg-white py-1 shadow-xl">{searchResults.map((r) => <button key={r.label} onMouseDown={(e) => { e.preventDefault(); navigateTo(r.label); }} className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-[11px] font-semibold text-slate-600 hover:bg-purple-50 hover:text-[#5419b5]"><r.icon size={14}/>{r.label}</button>)}</div>}</div></div><div className="flex shrink-0 items-center gap-4 text-[10px] sm:gap-5"><div className="hidden text-right sm:block"><p className="text-[9px] font-bold uppercase tracking-wider text-slate-400">92.5 Silver</p>{rateStatus === 'ready'
   ? <p className="text-base font-bold text-emerald-600">₹{rate.toFixed(2)} <span className="text-[10px] font-semibold text-slate-500">/g</span></p>
-  : <button onClick={() => navigate('Silver Rate')} className={`text-base font-bold ${rateStatus === 'loading' ? 'animate-pulse text-slate-400' : 'text-amber-600'}`}>{rateStatus === 'loading' ? '…' : 'Set rate'}</button>}</div><NotificationCenter userId={currentUser.id} onNavigate={navigate} /><button onClick={() => navigate('Settings')} aria-label="System Settings" className="grid h-8 w-8 place-items-center rounded-full text-slate-600 transition hover:bg-slate-100"><Settings size={16} /></button><div className="flex items-center gap-2.5 border-l border-slate-100 pl-4"><UserMenu user={currentUser} onNavigate={navigate} onLogout={async () => { await logout(); setCurrentUser(null); }} /></div></div></header>
+  : <button onClick={() => navigate('Silver Rate')} className={`text-base font-bold ${rateStatus === 'loading' ? 'animate-pulse text-slate-400' : 'text-amber-600'}`}>{rateStatus === 'loading' ? '…' : 'Set rate'}</button>}</div><NotificationCenter onNavigate={navigate} /><button onClick={() => navigate('Settings')} aria-label="System Settings" className="grid h-8 w-8 place-items-center rounded-full text-slate-600 transition hover:bg-slate-100"><Settings size={16} /></button><div className="flex items-center gap-2.5 border-l border-slate-100 pl-4"><UserMenu user={currentUser} onNavigate={navigate} onLogout={async () => { await logout(); setCurrentUser(null); }} /></div></div></header>
       <div className="px-5 py-5 md:px-6 xl:px-8">
         <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
           <div><h1 className="text-xl font-bold">{headings[active] || active}</h1><p className="mt-1 max-w-3xl text-xs text-slate-500">{subheadings[active] || ''}</p></div>
@@ -259,10 +275,11 @@ function App() {
 }
 
 function LoginScreen({ onLogin }: { onLogin: (user: ApiUser) => void }) {
-  const [identity, setIdentity] = useState('manager@opalline.in');
+  const [identity, setIdentity] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [shown, setShown] = useState(false);
 
   async function signIn() {
     setBusy(true);
@@ -271,14 +288,42 @@ function LoginScreen({ onLogin }: { onLogin: (user: ApiUser) => void }) {
     setBusy(false);
   }
 
-  return <div className="grid min-h-screen place-items-center bg-[#f7f8fc] p-4 text-[#1d2945]">
-    <form onSubmit={(event) => { event.preventDefault(); signIn(); }} className="w-full max-w-sm rounded-xl border border-slate-100 bg-white p-6 shadow-sm">
-      <div className="mb-5 flex items-center gap-3"><div className="grid h-10 w-10 place-items-center rounded-lg bg-[#4714a1] text-white"><Gem size={21}/></div><div><p className="font-bold">Opal Line Jewelry</p><p className="text-[10px] text-slate-400">Secure staff sign-in</p></div></div>
-       <div className="space-y-3"><label className="block text-[10px] font-bold text-slate-500">Email or Username<input required value={identity} onChange={(e) => setIdentity(e.target.value)} className="mt-1 h-9 w-full rounded-md border border-slate-200 px-3 text-xs outline-none focus:border-[#6f39bd]" /></label><label className="block text-[10px] font-bold text-slate-500">Password<input required type="password" value={password} onChange={(e) => setPassword(e.target.value)} className="mt-1 h-9 w-full rounded-md border border-slate-200 px-3 text-xs outline-none focus:border-[#6f39bd]" /></label></div>
-       <p className="mt-3 text-[10px] text-slate-400">Manager: manager@opalline.in · Role administration: master@opalline.in</p>
-       {error && <p className="mt-3 text-[10px] font-semibold text-red-500">{error}</p>}
-      <button disabled={busy} className="mt-5 w-full rounded-md bg-[#4714a1] py-2.5 text-[11px] font-bold text-white disabled:opacity-50">{busy ? 'Signing in...' : 'Sign In'}</button>
-    </form>
+  return <div className="grid min-h-screen bg-[#171028] lg:grid-cols-[1.1fr_1fr]">
+    <aside className="relative hidden flex-col justify-between overflow-hidden p-12 text-[#efe6d3] lg:flex">
+      <div aria-hidden="true" className="pointer-events-none absolute -left-40 -top-40 h-[28rem] w-[28rem] rounded-full bg-[#4714a1]/30 blur-3xl"/>
+      <div aria-hidden="true" className="pointer-events-none absolute -right-16 top-1/4 h-[20rem] w-[20rem] rounded-full border border-[#c9a86b]/15"/>
+      <div aria-hidden="true" className="pointer-events-none absolute -right-10 top-[calc(25%+1.5rem)] h-[17rem] w-[17rem] rounded-full border border-[#c9a86b]/10"/>
+      <div aria-hidden="true" className="pointer-events-none absolute -bottom-40 -right-24 h-[26rem] w-[26rem] rounded-full bg-[#c9a86b]/20 blur-3xl"/>
+      <div className="relative flex items-center gap-3">
+        <div className="grid h-12 w-12 place-items-center rounded-xl bg-[#4714a1] text-white"><Gem size={24}/></div>
+        <div><p className="font-serif text-2xl font-semibold tracking-wide">Opal Line</p><p className="text-[10px] uppercase tracking-[0.4em] text-[#c9a86b]">Jewelry</p></div>
+      </div>
+      <div className="relative">
+        <p className="font-serif text-5xl leading-tight">Precision in<br />every detail.</p>
+        <div className="mt-8 h-px w-20 bg-[#c9a86b]"/>
+        <p className="mt-8 max-w-xs text-sm leading-relaxed text-[#a99bc4]">A private workspace for Opal Line Jewelry - stock, billing, and reporting under one secure roof.</p>
+      </div>
+      <p className="relative text-[11px] tracking-wide text-[#7f6f9e]">Opal Line Jewelry &middot; Secure staff sign-in</p>
+    </aside>
+
+    <main className="grid min-h-screen place-items-center bg-[#f6f2ea] p-6">
+      <form onSubmit={(event) => { event.preventDefault(); signIn(); }} className="w-full max-w-[26rem]">
+        <div className="mb-4 flex items-center gap-3 lg:hidden"><div className="grid h-10 w-10 place-items-center rounded-lg bg-[#4714a1] text-white"><Gem size={20}/></div><div><p className="font-serif text-lg font-semibold">Opal Line Jewelry</p></div></div>
+        <h1 className="font-serif text-4xl font-semibold text-[#1c1226]">Welcome back</h1>
+        <p className="mt-2 text-sm text-[#7a6f8f]">Sign in to your workspace to continue.</p>
+        <div className="mt-8 space-y-4">
+          <label className="block text-xs font-bold text-[#4a3a52]">Email or Username<input required value={identity} onChange={(e) => setIdentity(e.target.value)} className="mt-1.5 h-12 w-full rounded-lg border border-[#e4dbc8] bg-[#fdfbf6] px-3.5 text-sm text-[#1c1226] outline-none transition focus:border-[#4714a1] focus:ring-2 focus:ring-[#4714a1]/15" /></label>
+          <label className="block text-xs font-bold text-[#4a3a52]">Password<span className="relative mt-1.5 block"><input required type={shown ? 'text' : 'password'} value={password} onChange={(e) => setPassword(e.target.value)} className="h-12 w-full rounded-lg border border-[#e4dbc8] bg-[#fdfbf6] px-3.5 pr-11 text-sm text-[#1c1226] outline-none transition focus:border-[#4714a1] focus:ring-2 focus:ring-[#4714a1]/15" /><button type="button" onClick={() => setShown((value) => !value)} aria-label={shown ? 'Hide password' : 'Show password'} aria-pressed={shown} className="absolute right-1.5 top-1/2 -translate-y-1/2 grid h-8 w-8 place-items-center rounded-md text-[#8b7fa0] transition hover:text-[#4714a1]">{shown ? <EyeOff size={17}/> : <Eye size={17}/>}</button></span></label>
+        </div>
+        <div className="mt-5 flex items-center justify-between">
+          <label className="flex items-center gap-2 text-xs text-[#6d6282]"><input type="checkbox" className="h-4 w-4 rounded accent-[#4714a1]" /> Remember me</label>
+          <a href="#" onClick={(event) => { event.preventDefault(); }} className="text-xs font-semibold text-[#4714a1] hover:underline">Forgot password?</a>
+        </div>
+        {error && <p role="alert" className="mt-4 rounded-md bg-red-50 px-3 py-2 text-xs font-medium text-red-600">{error}</p>}
+        <button disabled={busy} className="mt-6 flex h-[3.25rem] w-full items-center justify-center rounded-lg bg-[#4714a1] text-sm font-bold text-white transition hover:bg-[#3c0f86] disabled:opacity-50">{busy ? 'Signing in...' : 'Sign In'}</button>
+        <p className="mt-6 text-[10px] tracking-wide text-[#8b7fa0]">Protected area &middot; Authorized staff only</p>
+      </form>
+    </main>
   </div>;
 }
 

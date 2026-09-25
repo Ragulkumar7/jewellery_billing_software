@@ -37,6 +37,7 @@ function shopifyConfig() {
     accessToken: env.SHOPIFY_ADMIN_ACCESS_TOKEN,
     apiVersion: env.SHOPIFY_API_VERSION,
     ...(env.SHOPIFY_LOCATION_ID ? { locationId: env.SHOPIFY_LOCATION_ID } : {}),
+    ...(env.SHOPIFY_REQUEST_TIMEOUT_MS ? { timeoutMs: env.SHOPIFY_REQUEST_TIMEOUT_MS } : {}),
   };
 }
 
@@ -44,6 +45,15 @@ function shopifyClientOrThrow() {
   const config = shopifyConfig();
   if (!config) throw new ShopifyApiError("Shopify is not configured. Set SHOPIFY_STORE_DOMAIN and SHOPIFY_ADMIN_ACCESS_TOKEN.");
   return createShopifyClient(config);
+}
+
+// RFC 4180 CSV cell escaping plus a spreadsheet-formula-injection guard: cells
+// starting with =, +, -, @ are prefixed with a single quote so opening the
+// exported file in Excel/Sheets cannot execute formulas from customer data.
+export function escapeCsv(value: unknown): string {
+  const text = value === null || value === undefined ? "" : String(value);
+  const defused = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text;
+  return /[",\n]/.test(defused) ? `"${defused.replace(/"/g, '""')}"` : defused;
 }
 
 customersRouter.get("/api/customers", authenticate, requireScope("sales.customer.view"), async (req, res, next) => {
@@ -151,10 +161,6 @@ customersRouter.get("/api/customers/export", authenticate, requireScope("sales.c
               else 'Shopify' end as source
        from customers c order by c.created_at`,
     );
-    const escapeCsv = (value: unknown) => {
-      const text = value === null || value === undefined ? "" : String(value);
-      return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
-    };
     const header = ["Customer Code", "Name", "Mobile", "Email", "GSTIN", "Type", "Status", "City", "State", "Country", "PIN Code", "Total Purchases", "Outstanding", "Source", "Created At"];
     const lines = [header.join(","), ...rows.map((row) => [row.customer_code, row.name, row.mobile, row.email, row.gst_number, row.customer_type, row.status, row.city, row.state, row.country, row.pin_code, row.total_purchases, row.outstanding_balance, row.source, row.created_at].map(escapeCsv).join(","))];
     res.setHeader("Content-Type", "text/csv; charset=utf-8");

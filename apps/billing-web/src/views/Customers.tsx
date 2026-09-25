@@ -481,7 +481,7 @@ function CustomerFormModal({ customer, onClose, onSaved }: { customer: Customer 
           <button onClick={save} disabled={saving} className="w-full rounded-md bg-[#4714a1] py-2.5 text-[11px] font-bold text-white hover:bg-[#5419b5] disabled:opacity-50">{saving ? 'Saving...' : customer ? 'Save Changes' : 'Create Customer'}</button>
         </div>
       </div>
-    </div>
+    </div>  
   );
 }
 

@@ -1,8 +1,13 @@
 import { Router, type Router as RouterType } from "express";
 import { z } from "zod";
 import { pool } from "../db/pool.js";
-import { authenticate, requirePermission, type AuthenticatedRequest } from "../middleware/authorization.js";
-import { calculateUnitPrice, getCurrentSilverRate, isSilverRateValid } from "../services/pricing.js";
+import { authenticate, requireScope, scopeFilter, type AuthenticatedRequest } from "../middleware/authorization.js";
+import { escapeHtml } from "@repo/utils/string";
+import { badRequest, conflict, notFound } from "../middleware/http-error.js";
+import { calculateUnitPrice, getCurrentSilverRate, isSilverRateValid, silverRateAllowed } from "../services/pricing.js";
+import { ledgerSign } from "../services/accounting-rules.js";
+import { restockCancellation } from "../services/sales-cancellation.js";
+import { computeTotals, round2 } from "../services/finance.js";
 
 const lineSchema = z.object({
   productId: z.string().uuid(),
@@ -59,10 +64,6 @@ const orderStatusSchema = z.object({ action: z.enum(["Confirm", "Cancel"]), reas
 
 export const salesRouter: RouterType = Router();
 
-function round2(n: number): number {
-  return Math.round((n + Number.EPSILON) * 100) / 100;
-}
-
 function hasPerm(req: AuthenticatedRequest, key: string): boolean {
   return req.auth?.permissions.has("*") || req.auth?.permissions.has(key) || false;
 }
@@ -70,30 +71,18 @@ function hasPerm(req: AuthenticatedRequest, key: string): boolean {
 // Canonical pricing engine — our system controls pricing, never Shopify.
 async function currentSilverRate(client: { query(text: string): Promise<{ rows: any[] }> }): Promise<number> {
   const rate = await getCurrentSilverRate(client);
-  if (!isSilverRateValid(rate)) throw new Error("Silver rate is not configured. Set a rate before creating an invoice.");
+  if (!isSilverRateValid(rate)) throw badRequest("Silver rate is not configured. Set a rate before creating an invoice.");
   return rate;
 }
 
-function computeTotals(lines: { unitPrice: number; quantity: number; gstRate: number }[], discount: number) {
-  const itemized = lines.map((l) => ({ ...l, lineTotal: round2(l.unitPrice * l.quantity) }));
-  const grossSubtotal = itemized.reduce((s, l) => s + l.lineTotal, 0);
-  const safeDiscount = round2(Math.min(Math.max(0, discount), grossSubtotal));
-  let subtotal = 0;
-  let gstAmount = 0;
-  const allocated = itemized.map((l) => {
-    const alloc = grossSubtotal ? round2(safeDiscount * l.lineTotal / grossSubtotal) : 0;
-    const taxable = round2(l.lineTotal - alloc);
-    const lineGst = round2(taxable * (l.gstRate / 100));
-    subtotal += taxable;
-    gstAmount += lineGst;
-    return { ...l, lineDiscount: alloc, lineGst };
-  });
-  subtotal = round2(subtotal);
-  gstAmount = round2(gstAmount);
-  const beforeRound = subtotal + gstAmount;
-  const grandTotal = Math.round(beforeRound);
-  const roundOff = round2(grandTotal - beforeRound);
-  return { lines: allocated, subtotal, discount: safeDiscount, gstAmount, roundOff, grandTotal };
+// Reads the configured silver rate outside a transaction for the authority
+// gate (DEFECT-10A-02). Mirrors getCurrentSilverRate; null = not configured.
+async function configuredRate(): Promise<number | null> {
+  if (!pool) return null;
+  const { rows } = await pool.query("select rate_per_gram from silver_rates order by effective_date desc, effective_time desc, created_at desc limit 1");
+  const rate = rows[0]?.rate_per_gram;
+  if (rate === null || rate === undefined || rate === "") return null;
+  return isSilverRateValid(Number(rate)) ? Number(rate) : null;
 }
 
 type InvoiceLine = { productId: string; quantity: number; priceOverride?: number | undefined; overrideReason?: string | undefined };
@@ -104,8 +93,8 @@ async function buildPricedLines(client: { query(text: string, values?: unknown[]
   for (const line of lines) {
     const { rows } = await client.query("select * from products where id = $1 for update", [line.productId]);
     const product = rows[0];
-    if (!product || product.status !== "Active") throw new Error(`Product ${line.productId} is unavailable`);
-    if (product.stock_qty < line.quantity) throw new Error(`Insufficient stock for ${product.name}`);
+    if (!product || product.status !== "Active") throw badRequest(`Product ${line.productId} is unavailable`);
+    if (product.stock_qty < line.quantity) throw badRequest(`Insufficient stock for ${product.name}`);
     const unitPrice = line.priceOverride !== undefined ? round2(line.priceOverride) : calculateUnitPrice(product, rate);
     result.push({ product, unitPrice, quantity: line.quantity, lineTotal: round2(unitPrice * line.quantity) });
   }
@@ -122,11 +111,11 @@ async function persistInvoiceAndStock(client: { query(text: string, values?: unk
   const { input, customer, priced, totals, userId } = args;
   const paymentStatus = input.amountPaid >= totals.grandTotal ? "Paid" : input.amountPaid > 0 ? "Partially Paid" : "Unpaid";
   const invoiceResult = await client.query(
-    `insert into invoices (customer_id, customer_name, customer_mobile, invoice_type, status, payment_status, payment_method, subtotal, discount, gst_amount, round_off, grand_total, amount_paid, outstanding_balance, silver_rate, notes, source, shopify_order_id, confirmed_at, confirmed_by)
-     values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,now(),$19) returning *`,
+    `insert into invoices (customer_id, customer_name, customer_mobile, invoice_type, status, payment_status, payment_method, subtotal, discount, gst_amount, round_off, grand_total, amount_paid, outstanding_balance, silver_rate, notes, source, shopify_order_id, salesperson_id, confirmed_at, confirmed_by)
+     values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,now(),$20) returning *`,
     [input.customerId, customer.name, customer.mobile, input.invoiceType, paymentStatus, paymentStatus, input.paymentMethod ?? null,
      totals.subtotal, totals.discount, totals.gstAmount, totals.roundOff, totals.grandTotal, input.amountPaid,
-     Math.max(0, totals.grandTotal - input.amountPaid), input.silverRate, input.notes ?? null, input.source, input.shopifyOrderId ?? null, userId],
+     Math.max(0, totals.grandTotal - input.amountPaid), input.silverRate, input.notes ?? null, input.source, input.shopifyOrderId ?? null, userId, userId],
   );
   const invoice = invoiceResult.rows[0];
   for (const line of priced) {
@@ -145,6 +134,11 @@ async function persistInvoiceAndStock(client: { query(text: string, values?: unk
       "insert into payments (payment_number, direction, payment_type, party_name, party_id, reference, amount, payment_method, created_by) values ('PAY-' || to_char(current_date, 'YYYY') || '-' || nextval('payment_number_seq'), 'Incoming', 'Invoice Payment', $1, $2, $3, $4, $5, $6)",
       [customer.name, input.customerId, invoice.invoice_number, input.amountPaid, input.paymentMethod ?? "Cash", userId],
     );
+    const sign = ledgerSign("Incoming", "Invoice Payment", input.amountPaid);
+    await client.query(
+      "insert into ledger_entries (transaction_type, reference, debit, credit, description, created_by) values ('Incoming Payment', $1, $2, $3, $4, $5)",
+      [invoice.invoice_number, sign.debit, sign.credit, `Payment received on invoice ${invoice.invoice_number}`, userId],
+    );
   }
   await client.query(
     "insert into activity_logs (user_id, module, action, record_id, record_type, new_value, remarks) values ($1, 'Sales', 'Confirmed Sales Invoice', $2, 'Invoice', $3, $4)",
@@ -157,7 +151,7 @@ async function persistInvoiceAndStock(client: { query(text: string, values?: unk
 
 // Create invoice. draft=true persists a Draft (no stock/payment/customer changes).
 // Confirmed invoices run the full atomic flow: validate stock → invoice → items → stock movement → customer totals → payment → audit.
-salesRouter.post("/api/sales/invoices", authenticate, requirePermission("sales.invoice.create"), async (req: AuthenticatedRequest, res, next) => {
+salesRouter.post("/api/sales/invoices", authenticate, requireScope("sales.invoice.create"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = invoiceCreateSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid invoice payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -166,17 +160,24 @@ salesRouter.post("/api/sales/invoices", authenticate, requirePermission("sales.i
   if (input.discount > 0 && !hasPerm(req, "sales.invoice.discount")) return res.status(403).json({ success: false, message: "Missing permission: sales.invoice.discount" });
   if (input.amountPaid > 0 && !hasPerm(req, "sales.invoice.record_payment")) return res.status(403).json({ success: false, message: "Missing permission: sales.invoice.record_payment" });
   for (const line of input.lines) {
+    if (line.priceOverride !== undefined && !input.draft) return res.status(400).json({ success: false, message: "Price override is only allowed for draft invoices. Use an adjustment/credit note workflow for finalized invoices." });
     if (line.priceOverride !== undefined && !hasPerm(req, "sales.invoice.price_override")) return res.status(403).json({ success: false, message: "Missing permission: sales.invoice.price_override" });
     if (line.priceOverride !== undefined && !line.overrideReason) return res.status(400).json({ success: false, message: "A reason is required for price overrides" });
+  }
+  if (input.silverRate !== undefined) {
+    const configured = await configuredRate();
+    if (!silverRateAllowed(input.silverRate, configured, hasPerm(req, "sales.invoice.price_override"))) {
+      return res.status(configured === null ? 400 : 403).json({ success: false, message: configured === null ? "Silver rate is not configured. Set a rate before creating an invoice." : "Missing permission: sales.invoice.price_override" });
+    }
   }
 
   const client = await pool.connect();
   try {
     await client.query("begin");
-    const customerResult = await client.query("select id, name, mobile, status from customers where id = $1 for share", [input.customerId]);
-    if (!customerResult.rows[0]) throw new Error("A valid customer is required for every sale");
+    const customerResult = await client.query("select id, name, mobile, status from customers where id = $1 for no key update", [input.customerId]);
+    if (!customerResult.rows[0]) throw badRequest("A valid customer is required for every sale");
     const customer = customerResult.rows[0];
-    if (!input.draft && customer.status !== "Active") throw new Error(`Customer ${customer.name} is inactive and cannot be used for a new sale`);
+    if (!input.draft && customer.status !== "Active") throw badRequest(`Customer ${customer.name} is inactive and cannot be used for a new sale`);
     const rate = input.silverRate ?? await currentSilverRate(client);
     if (input.draft) {
       const totals = { lines: [], subtotal: 0, discount: 0, gstAmount: 0, roundOff: 0, grandTotal: 0 };
@@ -185,7 +186,7 @@ salesRouter.post("/api/sales/invoices", authenticate, requirePermission("sales.i
       for (const line of input.lines) {
         const { rows } = await client.query("select * from products where id = $1", [line.productId]);
         const product = rows[0];
-        if (!product || product.status !== "Active") throw new Error(`Product ${line.productId} is unavailable`);
+        if (!product || product.status !== "Active") throw badRequest(`Product ${line.productId} is unavailable`);
         const unitPrice = line.priceOverride !== undefined ? round2(line.priceOverride) : calculateUnitPrice(product, rate);
         const lineTotal = round2(unitPrice * line.quantity);
         grand += lineTotal;
@@ -193,9 +194,9 @@ salesRouter.post("/api/sales/invoices", authenticate, requirePermission("sales.i
       }
       const draftTotals = computeTotals(pricedForDraft.map((l) => ({ unitPrice: l.unitPrice, quantity: l.quantity, gstRate: l.product.gst_rate })), input.discount);
       const invoiceResult = await client.query(
-        `insert into invoices (customer_id, customer_name, customer_mobile, invoice_type, status, payment_status, subtotal, discount, gst_amount, round_off, grand_total, amount_paid, outstanding_balance, silver_rate, notes, source, shopify_order_id)
-         values ($1,$2,$3,$4,'Draft','Unpaid',$5,$6,$7,$8,$9,0,$9,$10,$11,$12,$13) returning *`,
-        [input.customerId, customer.name, customer.mobile, input.invoiceType, draftTotals.subtotal, draftTotals.discount, draftTotals.gstAmount, draftTotals.roundOff, draftTotals.grandTotal, rate, input.notes ?? null, input.source, input.shopifyOrderId ?? null],
+        `insert into invoices (customer_id, customer_name, customer_mobile, invoice_type, status, payment_status, subtotal, discount, gst_amount, round_off, grand_total, amount_paid, outstanding_balance, silver_rate, notes, source, shopify_order_id, salesperson_id)
+         values ($1,$2,$3,$4,'Draft','Unpaid',$5,$6,$7,$8,$9,0,$9,$10,$11,$12,$13,$14) returning *`,
+        [input.customerId, customer.name, customer.mobile, input.invoiceType, draftTotals.subtotal, draftTotals.discount, draftTotals.gstAmount, draftTotals.roundOff, draftTotals.grandTotal, rate, input.notes ?? null, input.source, input.shopifyOrderId ?? null, req.auth?.userId ?? null],
       );
       const invoice = invoiceResult.rows[0];
       for (const line of pricedForDraft) {
@@ -242,48 +243,83 @@ salesRouter.post("/api/sales/invoices", authenticate, requirePermission("sales.i
   }
 });
 
-// Legacy endpoint kept for backward compatibility (createSale). Trusts client-computed line prices.
-salesRouter.post("/api/sales", authenticate, requirePermission("sales.invoice.create"), async (req: AuthenticatedRequest, res, next) => {
+// Legacy endpoint kept for backward compatibility (createSale). The server
+// remains authoritative: client line prices and totals are ignored and
+// re-derived from the canonical engine, and a deviating silver rate requires
+// price_override (DEFECT-10A-01/DEFECT-10A-02 regression).
+salesRouter.post("/api/sales", authenticate, requireScope("sales.invoice.create"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = legacySaleSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid sale payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   const sale = parsed.data;
+  if (!sale.draft && !hasPerm(req, "sales.invoice.confirm")) return res.status(403).json({ success: false, message: "Missing permission: sales.invoice.confirm" });
+  if (sale.discount > 0 && !hasPerm(req, "sales.invoice.discount")) return res.status(403).json({ success: false, message: "Missing permission: sales.invoice.discount" });
+  if (sale.amountPaid > 0 && !hasPerm(req, "sales.invoice.record_payment")) return res.status(403).json({ success: false, message: "Missing permission: sales.invoice.record_payment" });
+  if (sale.silverRate > 0) {
+    const configured = await configuredRate();
+    if (!silverRateAllowed(sale.silverRate, configured, hasPerm(req, "sales.invoice.price_override"))) {
+      return res.status(configured === null ? 400 : 403).json({ success: false, message: configured === null ? "Silver rate is not configured. Set a rate before creating a sale." : "Missing permission: sales.invoice.price_override" });
+    }
+  }
   const client = await pool.connect();
   try {
     await client.query("begin");
-    const customerResult = await client.query("select id, name, mobile, status from customers where id = $1 for share", [sale.customerId]);
-    if (!customerResult.rows[0]) throw new Error("A valid customer is required for every sale");
+    const customerResult = await client.query("select id, name, mobile, status from customers where id = $1 for no key update", [sale.customerId]);
+    if (!customerResult.rows[0]) throw badRequest("A valid customer is required for every sale");
     const customer = customerResult.rows[0];
-    if (!sale.draft && customer.status !== "Active") throw new Error(`Customer ${customer.name} is inactive and cannot be used for a new sale`);
-    const paymentStatus = sale.amountPaid >= sale.grandTotal ? "Paid" : sale.amountPaid > 0 ? "Partially Paid" : "Unpaid";
-    const invoiceResult = await client.query(
-      `insert into invoices (customer_id, customer_name, customer_mobile, invoice_type, status, payment_status, payment_method, subtotal, discount, gst_amount, round_off, grand_total, amount_paid, outstanding_balance, silver_rate, notes, source, shopify_order_id, confirmed_at, confirmed_by)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20) returning *`,
-      [sale.customerId, sale.customerName, sale.customerMobile ?? null, sale.invoiceType, sale.draft ? "Draft" : paymentStatus, sale.draft ? "Unpaid" : paymentStatus, sale.paymentMethod ?? null, sale.subtotal, sale.discount, sale.gstAmount, sale.roundOff, sale.grandTotal, sale.draft ? 0 : sale.amountPaid, Math.max(0, sale.grandTotal - (sale.draft ? 0 : sale.amountPaid)), sale.silverRate, sale.notes ?? null, sale.source, sale.shopifyOrderId ?? null, sale.draft ? null : new Date(), sale.draft ? null : (req.auth?.userId ?? null)],
-    );
-    const invoice = invoiceResult.rows[0];
-    for (const line of sale.lines) {
-      const productResult = await client.query("select * from products where id = $1 for update", [line.productId]);
-      const product = productResult.rows[0];
-      if (!product || product.status !== "Active") throw new Error("Product is unavailable");
-      if (!sale.draft && product.stock_qty < line.quantity) throw new Error(`Insufficient stock for ${product.name}`);
-      await client.query(
-        `insert into invoice_items (invoice_id, product_id, sku, name, purity, gross_weight, net_weight, stone_weight, silver_rate, making_charge, stone_charge, other_charge, gst_rate, quantity, unit_price, line_total)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
-        [invoice.id, product.id, product.sku, product.name, product.purity, product.gross_weight, product.net_weight, product.stone_weight, line.silverRate, product.making_charge, product.stone_charge, product.other_charge, product.gst_rate, line.quantity, line.unitPrice, line.lineTotal],
-      );
-      if (!sale.draft) {
-        const updated = await client.query("update products set stock_qty = stock_qty - $1, sold_qty = sold_qty + $1, stock_updated_at = now() where id = $2 returning stock_qty", [line.quantity, product.id]);
-        await client.query("insert into stock_movements (product_id, movement_type, quantity_change, resulting_qty, reference, reference_type, created_by) values ($1, 'Sale', $2, $3, $4, 'Invoice', $5)", [product.id, -line.quantity, updated.rows[0].stock_qty, invoice.invoice_number, req.auth?.userId ?? null]);
+    if (!sale.draft && customer.status !== "Active") throw badRequest(`Customer ${customer.name} is inactive and cannot be used for a new sale`);
+    const rate = sale.silverRate > 0 ? sale.silverRate : await currentSilverRate(client);
+    const lines = sale.lines.map((l) => ({ productId: l.productId, quantity: l.quantity }));
+    if (sale.draft) {
+      const pricedForDraft: { product: any; unitPrice: number; quantity: number; lineTotal: number }[] = [];
+      for (const line of lines) {
+        const { rows } = await client.query("select * from products where id = $1", [line.productId]);
+        const product = rows[0];
+        if (!product || product.status !== "Active") throw badRequest(`Product ${line.productId} is unavailable`);
+        const unitPrice = calculateUnitPrice(product, rate);
+        pricedForDraft.push({ product, unitPrice, quantity: line.quantity, lineTotal: round2(unitPrice * line.quantity) });
       }
+      const draftTotals = computeTotals(pricedForDraft.map((l) => ({ unitPrice: l.unitPrice, quantity: l.quantity, gstRate: l.product.gst_rate })), sale.discount);
+      const invoiceResult = await client.query(
+        `insert into invoices (customer_id, customer_name, customer_mobile, invoice_type, status, payment_status, subtotal, discount, gst_amount, round_off, grand_total, amount_paid, outstanding_balance, silver_rate, notes, source, shopify_order_id, salesperson_id)
+         values ($1,$2,$3,$4,'Draft','Unpaid',$5,$6,$7,$8,$9,0,$9,$10,$11,$12,$13,$14) returning *`,
+        [sale.customerId, customer.name, customer.mobile, sale.invoiceType, draftTotals.subtotal, draftTotals.discount, draftTotals.gstAmount, draftTotals.roundOff, draftTotals.grandTotal, rate, sale.notes ?? null, sale.source, sale.shopifyOrderId ?? null, req.auth?.userId ?? null],
+      );
+      const invoice = invoiceResult.rows[0];
+      for (const line of pricedForDraft) {
+        const p = line.product;
+        await client.query(
+          `insert into invoice_items (invoice_id, product_id, sku, name, purity, gross_weight, net_weight, stone_weight, silver_rate, making_charge, stone_charge, other_charge, gst_rate, quantity, unit_price, line_total)
+           values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+          [invoice.id, p.id, p.sku, p.name, p.purity, p.gross_weight, p.net_weight, p.stone_weight, rate, p.making_charge, p.stone_charge, p.other_charge, p.gst_rate, line.quantity, line.unitPrice, line.lineTotal],
+        );
+      }
+      await client.query(
+        "insert into activity_logs (user_id, module, action, record_id, record_type, new_value, remarks) values ($1, 'Sales', 'Created Draft Invoice', $2, 'Invoice', $3, $4)",
+        [req.auth?.userId ?? null, invoice.id, JSON.stringify({ invoiceNumber: invoice.invoice_number, total: draftTotals.grandTotal }), `Draft invoice ${invoice.invoice_number} created — ₹${draftTotals.grandTotal}`],
+      );
+      await client.query("commit");
+      return res.status(201).json({ success: true, data: invoice });
     }
-    if (!sale.draft && sale.customerId) {
-      await client.query("update customers set total_purchases = total_purchases + $1, outstanding_balance = outstanding_balance + $2, loyalty_points = loyalty_points + floor($1 / 100) where id = $3", [sale.grandTotal, Math.max(0, sale.grandTotal - sale.amountPaid), sale.customerId]);
-    }
-    if (!sale.draft && sale.amountPaid > 0) {
-      await client.query("insert into payments (payment_number, direction, payment_type, party_name, party_id, reference, amount, payment_method, created_by) values ('PAY-' || to_char(current_date, 'YYYY') || '-' || nextval('payment_number_seq'), 'Incoming', 'Invoice Payment', $1, $2, $3, $4, $5, $6)", [sale.customerName, sale.customerId ?? null, invoice.invoice_number, sale.amountPaid, sale.paymentMethod ?? "Cash", req.auth?.userId ?? null]);
-    }
-    await client.query("insert into activity_logs (user_id, module, action, record_id, record_type, new_value, remarks) values ($1, 'Sales', $2, $3, 'Invoice', $4, $5)", [req.auth?.userId ?? null, sale.draft ? "Created Draft Invoice" : "Created Sales Invoice", invoice.id, JSON.stringify({ invoiceNumber: invoice.invoice_number, total: sale.grandTotal }), `Invoice ${invoice.invoice_number} ${sale.draft ? "drafted" : "created"} — ₹${sale.grandTotal}`]);
+    const priced = await buildPricedLines(client, lines, rate);
+    const totals = computeTotals(priced.map((l) => ({ unitPrice: l.unitPrice, quantity: l.quantity, gstRate: l.product.gst_rate })), sale.discount);
+    const invoice = await persistInvoiceAndStock(client, {
+      input: {
+        customerId: sale.customerId,
+        invoiceType: sale.invoiceType,
+        paymentMethod: sale.paymentMethod ?? null,
+        notes: sale.notes ?? null,
+        source: sale.source,
+        shopifyOrderId: sale.shopifyOrderId ?? null,
+        silverRate: rate,
+        amountPaid: sale.amountPaid,
+        discount: sale.discount,
+      },
+      customer,
+      priced,
+      totals,
+      userId: req.auth?.userId ?? null,
+    });
     await client.query("commit");
     res.status(201).json({ success: true, data: invoice });
   } catch (error) {
@@ -294,16 +330,18 @@ salesRouter.post("/api/sales", authenticate, requirePermission("sales.invoice.cr
   }
 });
 
-salesRouter.get("/api/sales/invoices/:id", authenticate, requirePermission("sales.invoice.view"), async (req, res, next) => {
+salesRouter.get("/api/sales/invoices/:id", authenticate, requireScope("sales.invoice.view", "i.salesperson_id"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
+    const params: unknown[] = [req.params.id];
+    const ownerFilter = scopeFilter(req, "sales.invoice.view", "i.salesperson_id", params);
     const invoiceResult = await pool.query(
       `select i.*,
         i.subtotal::float8 as subtotal, i.discount::float8 as discount, i.gst_amount::float8 as gst_amount,
         i.round_off::float8 as round_off, i.grand_total::float8 as grand_total, i.amount_paid::float8 as amount_paid,
         i.outstanding_balance::float8 as outstanding_balance, i.silver_rate::float8 as silver_rate,
         c.email, c.shopify_customer_id
-       from invoices i left join customers c on c.id = i.customer_id where i.id = $1`, [req.params.id],
+       from invoices i left join customers c on c.id = i.customer_id where i.id = $1${ownerFilter ? ` and ${ownerFilter}` : ""}`, params,
     );
     const invoice = invoiceResult.rows[0];
     if (!invoice) return res.status(404).json({ success: false, message: "Invoice not found" });
@@ -322,7 +360,7 @@ salesRouter.get("/api/sales/invoices/:id", authenticate, requirePermission("sale
 });
 
 // Confirm a Draft invoice — atomic: re-validate stock → deduct → stock movement → customer totals → payment → audit.
-salesRouter.post("/api/sales/invoices/:id/confirm", authenticate, requirePermission("sales.invoice.confirm"), async (req: AuthenticatedRequest, res, next) => {
+salesRouter.post("/api/sales/invoices/:id/confirm", authenticate, requireScope("sales.invoice.confirm"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = confirmSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid confirm payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -331,19 +369,21 @@ salesRouter.post("/api/sales/invoices/:id/confirm", authenticate, requirePermiss
   const client = await pool.connect();
   try {
     await client.query("begin");
-    const invoiceResult = await client.query("select * from invoices where id = $1 for update", [req.params.id]);
+    const invoiceParams: unknown[] = [req.params.id];
+    const invoiceOwnerFilter = scopeFilter(req, "sales.invoice.confirm", "salesperson_id", invoiceParams);
+    const invoiceResult = await client.query(`select * from invoices where id = $1${invoiceOwnerFilter ? ` and ${invoiceOwnerFilter}` : ""} for update`, invoiceParams);
     const invoice = invoiceResult.rows[0];
-    if (!invoice) throw new Error("Invoice not found");
-    if (invoice.status !== "Draft") throw new Error(`Only draft invoices can be confirmed (current: ${invoice.status})`);
-    const customerResult = await client.query("select id, name, mobile, status from customers where id = $1 for share", [invoice.customer_id]);
-    if (!customerResult.rows[0]) throw new Error("A valid customer is required for every sale");
-    if (customerResult.rows[0].status !== "Active") throw new Error(`Customer ${customerResult.rows[0].name} is inactive and cannot be used for a new sale`);
+    if (!invoice) throw notFound("Invoice not found");
+    if (invoice.status !== "Draft") throw conflict(`Only draft invoices can be confirmed (current: ${invoice.status})`);
+    const customerResult = await client.query("select id, name, mobile, status from customers where id = $1 for no key update", [invoice.customer_id]);
+    if (!customerResult.rows[0]) throw badRequest("A valid customer is required for every sale");
+    if (customerResult.rows[0].status !== "Active") throw badRequest(`Customer ${customerResult.rows[0].name} is inactive and cannot be used for a new sale`);
     const itemsResult = await client.query("select * from invoice_items where invoice_id = $1", [invoice.id]);
     for (const item of itemsResult.rows) {
       const productResult = await client.query("select * from products where id = $1 for update", [item.product_id]);
       const product = productResult.rows[0];
-      if (!product || product.status !== "Active") throw new Error(`Product ${item.name} is unavailable`);
-      if (product.stock_qty < item.quantity) throw new Error(`Insufficient stock for ${item.name}`);
+      if (!product || product.status !== "Active") throw badRequest(`Product ${item.name} is unavailable`);
+      if (product.stock_qty < item.quantity) throw badRequest(`Insufficient stock for ${item.name}`);
       const updated = await client.query("update products set stock_qty = stock_qty - $1, sold_qty = sold_qty + $1, stock_updated_at = now() where id = $2 returning stock_qty", [item.quantity, product.id]);
       await client.query("insert into stock_movements (product_id, movement_type, quantity_change, resulting_qty, reference, reference_type, created_by) values ($1, 'Sale', $2, $3, $4, 'Invoice', $5)", [product.id, -item.quantity, updated.rows[0].stock_qty, invoice.invoice_number, req.auth?.userId ?? null]);
     }
@@ -355,6 +395,8 @@ salesRouter.post("/api/sales/invoices/:id/confirm", authenticate, requirePermiss
     await client.query("update customers set total_purchases = total_purchases + $1, outstanding_balance = outstanding_balance + $2, loyalty_points = loyalty_points + floor($1 / 100) where id = $3", [Number(invoice.grand_total), Math.max(0, Number(invoice.grand_total) - amountPaid), invoice.customer_id]);
     if (amountPaid > 0) {
       await client.query("insert into payments (payment_number, direction, payment_type, party_name, party_id, reference, amount, payment_method, created_by) values ('PAY-' || to_char(current_date, 'YYYY') || '-' || nextval('payment_number_seq'), 'Incoming', 'Invoice Payment', $1, $2, $3, $4, $5, $6)", [customerResult.rows[0].name, invoice.customer_id, invoice.invoice_number, amountPaid, paymentMethod ?? "Cash", req.auth?.userId ?? null]);
+      const sign = ledgerSign("Incoming", "Invoice Payment", amountPaid);
+      await client.query("insert into ledger_entries (transaction_type, reference, debit, credit, description, created_by) values ('Incoming Payment', $1, $2, $3, $4, $5)", [invoice.invoice_number, sign.debit, sign.credit, `Payment received on invoice ${invoice.invoice_number}`, req.auth?.userId ?? null]);
     }
     await client.query("insert into activity_logs (user_id, module, action, record_id, record_type, new_value, remarks) values ($1, 'Sales', 'Confirmed Sales Invoice', $2, 'Invoice', $3, $4)", [req.auth?.userId ?? null, invoice.id, JSON.stringify({ invoiceNumber: invoice.invoice_number, fromStatus: "Draft", toStatus: paymentStatus }), `Invoice ${invoice.invoice_number} confirmed — ₹${invoice.grand_total}`]);
     await client.query("commit");
@@ -368,7 +410,7 @@ salesRouter.post("/api/sales/invoices/:id/confirm", authenticate, requirePermiss
 });
 
 // Record an additional payment against a confirmed invoice.
-salesRouter.post("/api/sales/invoices/:id/payment", authenticate, requirePermission("sales.invoice.record_payment"), async (req: AuthenticatedRequest, res, next) => {
+salesRouter.post("/api/sales/invoices/:id/payment", authenticate, requireScope("sales.invoice.record_payment"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = paymentSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid payment payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -376,11 +418,13 @@ salesRouter.post("/api/sales/invoices/:id/payment", authenticate, requirePermiss
   const client = await pool.connect();
   try {
     await client.query("begin");
-    const invoiceResult = await client.query("select * from invoices where id = $1 for update", [req.params.id]);
+    const invoiceParams: unknown[] = [req.params.id];
+    const invoiceOwnerFilter = scopeFilter(req, "sales.invoice.record_payment", "salesperson_id", invoiceParams);
+    const invoiceResult = await client.query(`select * from invoices where id = $1${invoiceOwnerFilter ? ` and ${invoiceOwnerFilter}` : ""} for update`, invoiceParams);
     const invoice = invoiceResult.rows[0];
-    if (!invoice) throw new Error("Invoice not found");
-    if (["Cancelled", "Returned", "Draft"].includes(invoice.status)) throw new Error(`Payments cannot be recorded on ${invoice.status} invoices`);
-    if (amount > Number(invoice.outstanding_balance) + 0.001) throw new Error(`Payment exceeds the outstanding balance of ${invoice.outstanding_balance}`);
+    if (!invoice) throw notFound("Invoice not found");
+    if (["Cancelled", "Returned", "Draft"].includes(invoice.status)) throw conflict(`Payments cannot be recorded on ${invoice.status} invoices`);
+    if (amount > Number(invoice.outstanding_balance) + 0.001) throw badRequest(`Payment exceeds the outstanding balance of ${invoice.outstanding_balance}`);
     const newPaid = round2(Number(invoice.amount_paid) + amount);
     const newOutstanding = round2(Number(invoice.grand_total) - newPaid);
     const newStatus = newOutstanding <= 0 ? "Paid" : "Partially Paid";
@@ -388,11 +432,12 @@ salesRouter.post("/api/sales/invoices/:id/payment", authenticate, requirePermiss
       "insert into payments (payment_number, direction, payment_type, party_name, party_id, reference, amount, payment_method, status, notes, created_by) values ('PAY-' || to_char(current_date, 'YYYY') || '-' || nextval('payment_number_seq'), 'Incoming', 'Invoice Payment', $1, $2, $3, $4, $5, 'Completed', $6, $7) returning *",
       [invoice.customer_name, invoice.customer_id, invoice.invoice_number, amount, method, notes ?? null, req.auth?.userId ?? null],
     );
-    await client.query("update invoices set amount_paid = $2, outstanding_balance = $3, payment_status = $4, updated_at = now() where id = $1", [invoice.id, newPaid, newOutstanding, newStatus]);
+    await client.query("update invoices set amount_paid = $2, outstanding_balance = $3, payment_status = $4, status = $5, updated_at = now() where id = $1", [invoice.id, newPaid, newOutstanding, newStatus, newStatus]);
     if (invoice.customer_id) {
       await client.query("update customers set outstanding_balance = greatest(0, outstanding_balance - $1) where id = $2", [amount, invoice.customer_id]);
     }
-    await client.query("insert into ledger_entries (transaction_type, reference, debit, credit, description, created_by) values ('Incoming Payment', $1, $2, 0, $3, $4)", [invoice.invoice_number, amount, `Payment received on invoice ${invoice.invoice_number}` + (notes ? ` — ${notes}` : ""), req.auth?.userId ?? null]);
+    const sign = ledgerSign("Incoming", "Invoice Payment", amount);
+    await client.query("insert into ledger_entries (transaction_type, reference, debit, credit, description, created_by) values ('Incoming Payment', $1, $2, $3, $4, $5)", [invoice.invoice_number, sign.debit, sign.credit, `Payment received on invoice ${invoice.invoice_number}` + (notes ? ` — ${notes}` : ""), req.auth?.userId ?? null]);
     await client.query("insert into activity_logs (user_id, module, action, record_id, record_type, new_value, remarks) values ($1, 'Sales', 'Recorded Invoice Payment', $2, 'Invoice', $3, $4)", [req.auth?.userId ?? null, invoice.id, JSON.stringify({ invoiceNumber: invoice.invoice_number, amount, method, balance: newOutstanding }), `₹${amount} received on ${invoice.invoice_number} via ${method}`]);
     await client.query("commit");
     res.json({ success: true, data: { payment: paymentResult.rows[0], newOutstanding, paymentStatus: newStatus } });
@@ -405,7 +450,7 @@ salesRouter.post("/api/sales/invoices/:id/payment", authenticate, requirePermiss
 });
 
 // Controlled cancellation — restock, reverse customer totals, no hard delete.
-salesRouter.post("/api/sales/invoices/:id/cancel", authenticate, requirePermission("sales.invoice.cancel"), async (req: AuthenticatedRequest, res, next) => {
+salesRouter.post("/api/sales/invoices/:id/cancel", authenticate, requireScope("sales.invoice.cancel"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = cancelSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "A cancellation reason is required", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -413,19 +458,80 @@ salesRouter.post("/api/sales/invoices/:id/cancel", authenticate, requirePermissi
   const client = await pool.connect();
   try {
     await client.query("begin");
-    const invoiceResult = await client.query("select * from invoices where id = $1 for update", [req.params.id]);
+    const invoiceParams: unknown[] = [req.params.id];
+    const invoiceOwnerFilter = scopeFilter(req, "sales.invoice.cancel", "salesperson_id", invoiceParams);
+    const invoiceResult = await client.query(`select * from invoices where id = $1${invoiceOwnerFilter ? ` and ${invoiceOwnerFilter}` : ""} for update`, invoiceParams);
     const invoice = invoiceResult.rows[0];
-    if (!invoice) throw new Error("Invoice not found");
-    if (["Cancelled", "Returned"].includes(invoice.status)) throw new Error(`Invoice is already ${invoice.status}`);
-    const itemsResult = await client.query("select * from invoice_items where invoice_id = $1", [invoice.id]);
-    for (const item of itemsResult.rows) {
-      const productResult = await client.query("select id from products where id = $1", [item.product_id]);
-      if (!productResult.rows[0]) continue;
-      const updated = await client.query("update products set stock_qty = stock_qty + $1, sold_qty = greatest(0, sold_qty - $1), stock_updated_at = now() where id = $2 returning stock_qty", [item.quantity, item.product_id]);
-      await client.query("insert into stock_movements (product_id, movement_type, quantity_change, resulting_qty, reference, reference_type, created_by) values ($1, 'Cancellation', $2, $3, $4, 'Invoice', $5)", [item.product_id, item.quantity, updated.rows[0].stock_qty, invoice.invoice_number, req.auth?.userId ?? null]);
+    if (!invoice) throw notFound("Invoice not found");
+    if (["Cancelled", "Returned"].includes(invoice.status)) throw conflict(`Invoice is already ${invoice.status}`);
+    // Gateway payments (Razorpay) are captured at the gateway — the ERP cannot
+    // refund them (no faked gateway refunds). Refuse cancellation while a
+    // captured gateway payment exists; the operator must refund at the Razorpay
+    // dashboard first and the ERP records the manual refund on its side.
+    const gatewayResult = await client.query(
+      "select payment_number, gateway_payment_id from payments where reference = $1 and status = 'Completed' and gateway_payment_id is not null",
+      [invoice.invoice_number],
+    );
+    if (gatewayResult.rows[0]) {
+      throw conflict(`Invoice ${invoice.invoice_number} has a captured Razorpay payment (${gatewayResult.rows[0].gateway_payment_id}). Process the refund at the Razorpay dashboard before cancelling — the ERP does not fake gateway refunds.`);
     }
-    if (invoice.customer_id) {
-      await client.query("update customers set total_purchases = greatest(0, total_purchases - $1), outstanding_balance = greatest(0, outstanding_balance - $2) where id = $3", [Number(invoice.grand_total), Number(invoice.outstanding_balance), invoice.customer_id]);
+    // Manual payments (Cash/UPI/Bank) already received must be returned to the
+    // customer at cancellation, minus any refunds already issued on prior
+    // processed Sales Returns (money already handed back must not be returned
+    // twice). Mirrors the sales-returns refund pattern (Outgoing/Refund payment
+    // + reversal ledger entry + audit), all inside this same transaction.
+    const priorRefundResult = await client.query(
+      `select coalesce(sum(p.amount), 0)::float8 as refunded
+       from payments p join sales_returns sr on sr.return_number = p.reference
+       where sr.invoice_id = $1 and p.direction = 'Outgoing' and p.payment_type = 'Refund' and p.status = 'Completed'`,
+      [invoice.id],
+    );
+    const priorRefunded = Number(priorRefundResult.rows[0]?.refunded ?? 0);
+    const refundOnCancel = round2(Math.max(0, Number(invoice.amount_paid) - priorRefunded));
+    if (refundOnCancel > 0.005) {
+      await client.query(
+        `insert into payments (payment_number, direction, payment_type, party_name, party_id, reference, amount, payment_method, status, notes, payment_date, created_by)
+         values ('PAY-' || to_char(current_date, 'YYYY') || '-' || nextval('payment_number_seq'), 'Outgoing', 'Refund', $1, $2, $3, $4, $5, 'Completed', $6, current_date, $7)`,
+        [invoice.customer_name, invoice.customer_id ?? null, invoice.invoice_number, refundOnCancel, invoice.payment_method ?? "Cash",
+         `Refund on cancelled invoice ${invoice.invoice_number}`, req.auth?.userId ?? null],
+      );
+      await client.query(
+        "insert into ledger_entries (transaction_type, reference, debit, credit, description, created_by) values ('Invoice Cancellation Refund', $1, $2, 0, $3, $4)",
+        [invoice.invoice_number, refundOnCancel, `Refund ₹${refundOnCancel} on cancelled invoice ${invoice.invoice_number}`, req.auth?.userId ?? null],
+      );
+      await client.query(
+        "insert into activity_logs (user_id, module, action, record_id, record_type, new_value, remarks) values ($1, 'Sales', 'Recorded Cancellation Refund', $2, 'Invoice', $3, $4)",
+        [req.auth?.userId ?? null, invoice.id, JSON.stringify({ invoiceNumber: invoice.invoice_number, refund: refundOnCancel }), `Refund ₹${refundOnCancel} recorded on cancelled invoice ${invoice.invoice_number}`],
+      );
+    }
+    // Draft invoices never deducted stock nor updated customer totals (create draft=true),
+    // so cancellation must not restock or debit the customer (DEFECT-10A-03).
+    // Non-draft: restock the net (non-returned) quantity only — quantities already
+    // returned on a prior Sales Return were restocked / reversed at that time
+    // (BATCH-10C-S14), so restocking them again would double-count.
+    if (invoice.status !== "Draft") {
+      const itemsResult = await client.query("select id, product_id, quantity from invoice_items where invoice_id = $1", [invoice.id]);
+      await restockCancellation(client, invoice, itemsResult.rows, req.auth?.userId ?? null);
+      // Reverse the customer totals the confirmation added (BATCH-2): a
+      // confirmed invoice credited total_purchases with the full grand total
+      // and outstanding_balance with the unpaid portion. Cancellation undoes
+      // those credits — minus any amount a processed Sales Return already
+      // reversed, so nothing is double-counted. Mirrors the sales-returns
+      // customer reversal (greatest(0, ...) keeps totals non-negative after
+      // prior corrections). Draft invoices never credited the customer, so
+      // the whole block is skipped for them.
+      const returnedTotalsResult = await client.query(
+        "select coalesce(sum(grand_total), 0)::float8 as returned_total from sales_returns where invoice_id = $1 and status = 'Processed'",
+        [invoice.id],
+      );
+      const returnedTotal = Number(returnedTotalsResult.rows[0]?.returned_total ?? 0);
+      const purchaseReversal = round2(Math.max(0, Number(invoice.grand_total) - returnedTotal));
+      if (invoice.customer_id) {
+        await client.query(
+          "update customers set total_purchases = greatest(0, total_purchases - $1), outstanding_balance = greatest(0, outstanding_balance - $2) where id = $3",
+          [purchaseReversal, Number(invoice.outstanding_balance), invoice.customer_id],
+        );
+      }
     }
     const updated = await client.query("update invoices set status = 'Cancelled', payment_status = 'Cancelled', outstanding_balance = 0, cancelled_at = now(), cancelled_by = $2, cancel_reason = $3, updated_at = now() where id = $1 returning *", [invoice.id, req.auth?.userId ?? null, reason]);
     await client.query("insert into activity_logs (user_id, module, action, record_id, record_type, new_value, remarks) values ($1, 'Sales', 'Cancelled Sales Invoice', $2, 'Invoice', $3, $4)", [req.auth?.userId ?? null, invoice.id, JSON.stringify({ invoiceNumber: invoice.invoice_number, reason }), `Invoice ${invoice.invoice_number} cancelled — ${reason}`]);
@@ -440,7 +546,7 @@ salesRouter.post("/api/sales/invoices/:id/cancel", authenticate, requirePermissi
 });
 
 // Price override on a line item — requires permission + reason, audited, invoice totals recomputed.
-salesRouter.post("/api/sales/invoices/:id/price-override", authenticate, requirePermission("sales.invoice.price_override"), async (req: AuthenticatedRequest, res, next) => {
+salesRouter.post("/api/sales/invoices/:id/price-override", authenticate, requireScope("sales.invoice.price_override"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = overrideSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid price override", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -448,13 +554,15 @@ salesRouter.post("/api/sales/invoices/:id/price-override", authenticate, require
   const client = await pool.connect();
   try {
     await client.query("begin");
-    const invoiceResult = await client.query("select * from invoices where id = $1 for update", [req.params.id]);
+    const invoiceParams: unknown[] = [req.params.id];
+    const invoiceOwnerFilter = scopeFilter(req, "sales.invoice.price_override", "salesperson_id", invoiceParams);
+    const invoiceResult = await client.query(`select * from invoices where id = $1${invoiceOwnerFilter ? ` and ${invoiceOwnerFilter}` : ""} for update`, invoiceParams);
     const invoice = invoiceResult.rows[0];
-    if (!invoice) throw new Error("Invoice not found");
-    if (["Cancelled", "Returned"].includes(invoice.status)) throw new Error("Prices cannot be overridden on cancelled or returned invoices");
+    if (!invoice) throw notFound("Invoice not found");
+    if (invoice.status !== "Draft") throw conflict("Price override is only allowed for draft invoices. Use an adjustment/credit note workflow for finalized invoices.");
     const lineResult = await client.query("select * from invoice_items where id = $1 and invoice_id = $2 for update", [lineId, invoice.id]);
     const line = lineResult.rows[0];
-    if (!line) throw new Error("Line item not found on this invoice");
+    if (!line) throw notFound("Line item not found on this invoice");
     const newLineTotal = round2(unitPrice * line.quantity);
     await client.query("update invoice_items set unit_price = $1, line_total = $2 where id = $3", [unitPrice, newLineTotal, lineId]);
     const itemsResult = await client.query("select quantity, unit_price, gst_rate from invoice_items where invoice_id = $1", [invoice.id]);
@@ -471,18 +579,22 @@ salesRouter.post("/api/sales/invoices/:id/price-override", authenticate, require
   }
 });
 
-// Printable invoice (HTML).
-salesRouter.get("/api/sales/invoices/:id/print", authenticate, requirePermission("sales.invoice.print"), async (req, res, next) => {
+// Printable invoice (HTML). All DB values are HTML-escaped so product/customer
+// names (which can originate from Shopify) cannot inject markup into the page.
+salesRouter.get("/api/sales/invoices/:id/print", authenticate, requireScope("sales.invoice.print", "salesperson_id"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
-    const invoiceResult = await pool.query("select * from invoices where id = $1", [req.params.id]);
+    const params: unknown[] = [req.params.id];
+    const ownerFilter = scopeFilter(req, "sales.invoice.print", "salesperson_id", params);
+    const invoiceResult = await pool.query(`select * from invoices where id = $1${ownerFilter ? ` and ${ownerFilter}` : ""}`, params);
     const invoice = invoiceResult.rows[0];
     if (!invoice) return res.status(404).json({ success: false, message: "Invoice not found" });
     const itemsResult = await pool.query("select * from invoice_items where invoice_id = $1 order by created_at", [invoice.id]);
-    const rows = itemsResult.rows.map((it) => `<tr><td>${it.name}<br/><span style="color:#888;font-size:10px">${it.sku || ""}</span></td><td>${it.purity || ""}</td><td>${Number(it.net_weight)} g</td><td>₹${Number(it.silver_rate).toFixed(2)}</td><td>${it.quantity}</td><td>₹${Number(it.unit_price).toFixed(2)}</td><td>₹${Number(it.line_total).toFixed(2)}</td></tr>`).join("");
+    const e = escapeHtml;
+    const rows = itemsResult.rows.map((it) => `<tr><td>${e(it.name)}<br/><span style="color:#888;font-size:10px">${e(it.sku)}</span></td><td>${e(it.purity)}</td><td>${Number(it.net_weight)} g</td><td>₹${Number(it.silver_rate).toFixed(2)}</td><td>${it.quantity}</td><td>₹${Number(it.unit_price).toFixed(2)}</td><td>₹${Number(it.line_total).toFixed(2)}</td></tr>`).join("");
     const html = `<!doctype html><html><head><meta charset="utf-8"/><title>Invoice ${invoice.invoice_number}</title><style>body{font-family:Arial,Helvetica,sans-serif;margin:0;padding:24px;color:#111}.head{display:flex;justify-content:space-between;border-bottom:2px solid #111;padding-bottom:12px;margin-bottom:16px}h1{font-size:18px;margin:0}.muted{color:#666;font-size:11px}table{width:100%;border-collapse:collapse;font-size:12px;margin-top:12px}th{background:#f1f1f1;text-align:left;padding:6px;font-size:11px}td{padding:6px;border-top:1px solid #eee}.totals{width:260px;margin-left:auto;margin-top:12px}.totals div{display:flex;justify-content:space-between;padding:4px 0;font-size:12px}.totals .grand{font-weight:bold;border-top:2px solid #111;margin-top:6px;padding-top:8px;font-size:14px}.status{display:inline-block;background:#f1f1f1;padding:2px 8px;border-radius:4px;font-size:11px}</style></head><body>
-    <div class="head"><div><h1>Opal Line Jewelry</h1><div class="muted">92.5 Sterling Silver Jewellery</div><div class="muted">Silver Rate (92.5): ₹${Number(invoice.silver_rate).toFixed(2)} / gm</div></div><div style="text-align:right"><div style="font-size:14px;font-weight:bold">TAX INVOICE</div><div class="muted">${invoice.invoice_number}</div><div class="muted">${String(invoice.invoice_date)}</div><span class="status">${invoice.status}</span></div></div>
-    <div style="display:flex;justify-content:space-between;font-size:12px"><div><div class="muted">BILL TO</div><div style="font-weight:bold;margin-top:4px">${invoice.customer_name}</div><div class="muted">${invoice.customer_mobile || ""}</div></div><div style="text-align:right"><div class="muted">SOURCE</div><div style="font-weight:bold;margin-top:4px">${invoice.source}</div><div class="muted">${invoice.shopify_order_id ? "Shopify Order " + invoice.shopify_order_id : ""}</div></div></div>
+    <div class="head"><div><h1>Opal Line Jewelry</h1><div class="muted">92.5 Sterling Silver Jewellery</div><div class="muted">Silver Rate (92.5): ₹${Number(invoice.silver_rate).toFixed(2)} / gm</div></div><div style="text-align:right"><div style="font-size:14px;font-weight:bold">TAX INVOICE</div><div class="muted">${e(invoice.invoice_number)}</div><div class="muted">${e(String(invoice.invoice_date))}</div><span class="status">${e(invoice.status)}</span></div></div>
+    <div style="display:flex;justify-content:space-between;font-size:12px"><div><div class="muted">BILL TO</div><div style="font-weight:bold;margin-top:4px">${e(invoice.customer_name)}</div><div class="muted">${e(invoice.customer_mobile)}</div></div><div style="text-align:right"><div class="muted">SOURCE</div><div style="font-weight:bold;margin-top:4px">${e(invoice.source)}</div><div class="muted">${invoice.shopify_order_id ? "Shopify Order " + e(invoice.shopify_order_id) : ""}</div></div></div>
     <table><thead><tr><th>Item</th><th>Purity</th><th>Net Wt</th><th>Rate</th><th>Qty</th><th>Price</th><th>Total</th></tr></thead><tbody>${rows}</tbody></table>
     <div class="totals"><div><span>Subtotal</span><span>₹${Number(invoice.subtotal + invoice.discount).toFixed(2)}</span></div><div><span>Discount</span><span>-₹${Number(invoice.discount).toFixed(2)}</span></div><div><span>GST</span><span>₹${Number(invoice.gst_amount).toFixed(2)}</span></div><div><span>Round Off</span><span>₹${Number(invoice.round_off).toFixed(2)}</span></div><div class="grand"><span>Grand Total</span><span>₹${Number(invoice.grand_total).toFixed(2)}</span></div><div><span>Amount Paid</span><span>₹${Number(invoice.amount_paid).toFixed(2)}</span></div><div><span>Outstanding</span><span>₹${Number(invoice.outstanding_balance).toFixed(2)}</span></div></div>
     </body></html>`;
@@ -492,7 +604,7 @@ salesRouter.get("/api/sales/invoices/:id/print", authenticate, requirePermission
 
 // ---------- Sales Orders ----------
 
-salesRouter.get("/api/sales/orders", authenticate, requirePermission("sales.order.view"), async (req, res, next) => {
+salesRouter.get("/api/sales/orders", authenticate, requireScope("sales.order.view", "o.created_by"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const status = req.query.status ? String(req.query.status) : null;
@@ -501,6 +613,8 @@ salesRouter.get("/api/sales/orders", authenticate, requirePermission("sales.orde
     const limit = Math.min(100, Math.max(1, Number(req.query.limit || 50)));
     const conditions: string[] = [];
     const params: unknown[] = [];
+    const ownerFilter = scopeFilter(req, "sales.order.view", "o.created_by", params);
+    if (ownerFilter) conditions.push(ownerFilter);
     if (status) { params.push(status); conditions.push(`o.status = $${params.length}`); }
     if (source) { params.push(source); conditions.push(`o.source = $${params.length}`); }
     if (q) { params.push(`%${q}%`); conditions.push(`(o.order_number ilike $${params.length} or o.notes ilike $${params.length} or exists (select 1 from customers c where c.id = o.customer_id and (c.name ilike $${params.length} or c.mobile ilike $${params.length} or c.email ilike $${params.length})))`); }
@@ -517,7 +631,7 @@ salesRouter.get("/api/sales/orders", authenticate, requirePermission("sales.orde
   } catch (error) { next(error); }
 });
 
-salesRouter.post("/api/sales/orders", authenticate, requirePermission("sales.order.create"), async (req: AuthenticatedRequest, res, next) => {
+salesRouter.post("/api/sales/orders", authenticate, requireScope("sales.order.create"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = orderCreateSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid order payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -527,17 +641,23 @@ salesRouter.post("/api/sales/orders", authenticate, requirePermission("sales.ord
     if (line.priceOverride !== undefined && !hasPerm(req, "sales.invoice.price_override")) return res.status(403).json({ success: false, message: "Missing permission: sales.invoice.price_override" });
     if (line.priceOverride !== undefined && !line.overrideReason) return res.status(400).json({ success: false, message: "A reason is required for price overrides" });
   }
+  if (input.silverRate !== undefined) {
+    const configured = await configuredRate();
+    if (!silverRateAllowed(input.silverRate, configured, hasPerm(req, "sales.invoice.price_override"))) {
+      return res.status(configured === null ? 400 : 403).json({ success: false, message: configured === null ? "Silver rate is not configured. Set a rate before creating an order." : "Missing permission: sales.invoice.price_override" });
+    }
+  }
   const client = await pool.connect();
   try {
     await client.query("begin");
-    const customerResult = await client.query("select id, name, mobile, status from customers where id = $1 for share", [input.customerId]);
-    if (!customerResult.rows[0]) throw new Error("A valid customer is required for every order");
+    const customerResult = await client.query("select id, name, mobile, status from customers where id = $1 for no key update", [input.customerId]);
+    if (!customerResult.rows[0]) throw badRequest("A valid customer is required for every order");
     const rate = input.silverRate ?? await currentSilverRate(client);
     const priced: { product: any; unitPrice: number; quantity: number; lineTotal: number }[] = [];
     for (const line of input.lines) {
       const { rows } = await client.query("select * from products where id = $1", [line.productId]);
       const product = rows[0];
-      if (!product || product.status !== "Active") throw new Error(`Product ${line.productId} is unavailable`);
+      if (!product || product.status !== "Active") throw badRequest(`Product ${line.productId} is unavailable`);
       const unitPrice = line.priceOverride !== undefined ? round2(line.priceOverride) : calculateUnitPrice(product, rate);
       priced.push({ product, unitPrice, quantity: line.quantity, lineTotal: round2(unitPrice * line.quantity) });
     }
@@ -567,12 +687,14 @@ salesRouter.post("/api/sales/orders", authenticate, requirePermission("sales.ord
   }
 });
 
-salesRouter.get("/api/sales/orders/:id", authenticate, requirePermission("sales.order.view"), async (req, res, next) => {
+salesRouter.get("/api/sales/orders/:id", authenticate, requireScope("sales.order.view", "o.created_by"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
+    const params: unknown[] = [req.params.id];
+    const ownerFilter = scopeFilter(req, "sales.order.view", "o.created_by", params);
     const orderResult = await pool.query(
       `select o.*, o.grand_total::float8 as grand_total, o.advance_amount::float8 as advance_amount, o.subtotal::float8 as subtotal, o.discount::float8 as discount, o.gst_amount::float8 as gst_amount, o.round_off::float8 as round_off, o.silver_rate::float8 as silver_rate, c.name as customer_name, c.mobile as customer_mobile, c.email as customer_email
-       from sales_orders o left join customers c on c.id = o.customer_id where o.id = $1`, [req.params.id],
+       from sales_orders o left join customers c on c.id = o.customer_id where o.id = $1${ownerFilter ? ` and ${ownerFilter}` : ""}`, params,
     );
     const order = orderResult.rows[0];
     if (!order) return res.status(404).json({ success: false, message: "Order not found" });
@@ -585,7 +707,7 @@ salesRouter.get("/api/sales/orders/:id", authenticate, requirePermission("sales.
 });
 
 // Confirm or cancel an order.
-salesRouter.post("/api/sales/orders/:id/status", authenticate, requirePermission("sales.order.view"), async (req: AuthenticatedRequest, res, next) => {
+salesRouter.post("/api/sales/orders/:id/status", authenticate, requireScope("sales.order.view"), async (req: AuthenticatedRequest, res, next) => {
   const parsed = orderStatusSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid order action", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
@@ -595,11 +717,13 @@ salesRouter.post("/api/sales/orders/:id/status", authenticate, requirePermission
   const client = await pool.connect();
   try {
     await client.query("begin");
-    const orderResult = await client.query("select * from sales_orders where id = $1 for update", [req.params.id]);
+    const orderParams: unknown[] = [req.params.id];
+    const orderOwnerFilter = scopeFilter(req, "sales.order.view", "created_by", orderParams);
+    const orderResult = await client.query(`select * from sales_orders where id = $1${orderOwnerFilter ? ` and ${orderOwnerFilter}` : ""} for update`, orderParams);
     const order = orderResult.rows[0];
-    if (!order) throw new Error("Order not found");
-    if (action === "Confirm" && order.status !== "Draft") throw new Error(`Only draft orders can be confirmed (current: ${order.status})`);
-    if (action === "Cancel" && order.status === "Converted") throw new Error("Converted orders cannot be cancelled");
+    if (!order) throw notFound("Order not found");
+    if (action === "Confirm" && order.status !== "Draft") throw conflict(`Only draft orders can be confirmed (current: ${order.status})`);
+    if (action === "Cancel" && order.status === "Converted") throw conflict("Converted orders cannot be cancelled");
     const nextStatus = action === "Confirm" ? "Confirmed" : "Cancelled";
     const updated = await client.query(
       `update sales_orders set status = $2, ${action === "Confirm" ? "confirmed_at = now(), confirmed_by = $3" : "cancelled_at = now(), cancelled_by = $3"} , notes = coalesce($4, notes), updated_at = now() where id = $1 returning *`,
@@ -617,23 +741,25 @@ salesRouter.post("/api/sales/orders/:id/status", authenticate, requirePermission
 });
 
 // Convert a Confirmed order into a Confirmed invoice (atomic stock deduction + customer totals).
-salesRouter.post("/api/sales/orders/:id/convert", authenticate, requirePermission("sales.order.convert_invoice"), async (req: AuthenticatedRequest, res, next) => {
+salesRouter.post("/api/sales/orders/:id/convert", authenticate, requireScope("sales.order.convert_invoice"), async (req: AuthenticatedRequest, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   const client = await pool.connect();
   try {
     await client.query("begin");
-    const orderResult = await client.query("select * from sales_orders where id = $1 for update", [req.params.id]);
+    const orderParams: unknown[] = [req.params.id];
+    const orderOwnerFilter = scopeFilter(req, "sales.order.convert_invoice", "created_by", orderParams);
+    const orderResult = await client.query(`select * from sales_orders where id = $1${orderOwnerFilter ? ` and ${orderOwnerFilter}` : ""} for update`, orderParams);
     const order = orderResult.rows[0];
-    if (!order) throw new Error("Order not found");
-    if (order.status !== "Confirmed") throw new Error(`Only confirmed orders can be converted (current: ${order.status})`);
-    const customerResult = await client.query("select id, name, mobile, status from customers where id = $1 for share", [order.customer_id]);
-    if (!customerResult.rows[0]) throw new Error("A valid customer is required for every sale");
-    if (customerResult.rows[0].status !== "Active") throw new Error(`Customer ${customerResult.rows[0].name} is inactive and cannot be used for a new sale`);
+    if (!order) throw notFound("Order not found");
+    if (order.status !== "Confirmed") throw conflict(`Only confirmed orders can be converted (current: ${order.status})`);
+    const customerResult = await client.query("select id, name, mobile, status from customers where id = $1 for no key update", [order.customer_id]);
+    if (!customerResult.rows[0]) throw badRequest("A valid customer is required for every sale");
+    if (customerResult.rows[0].status !== "Active") throw badRequest(`Customer ${customerResult.rows[0].name} is inactive and cannot be used for a new sale`);
     const itemsResult = await client.query("select * from sales_order_items where order_id = $1", [order.id]);
     const invoiceResult = await client.query(
-      `insert into invoices (customer_id, customer_name, customer_mobile, invoice_type, status, payment_status, subtotal, discount, gst_amount, round_off, grand_total, amount_paid, outstanding_balance, silver_rate, notes, source, shopify_order_id, confirmed_at, confirmed_by)
-       values ($1,$2,$3,'Tax Invoice','Unpaid','Unpaid',$4,$5,$6,$7,$8,0,$8,$9,$10,$11,$12,now(),$13) returning *`,
-      [order.customer_id, customerResult.rows[0].name, customerResult.rows[0].mobile, Number(order.subtotal), Number(order.discount), Number(order.gst_amount), Number(order.round_off), Number(order.grand_total), Number(order.silver_rate), order.notes, order.source, order.shopify_order_id ?? null, req.auth?.userId ?? null],
+      `insert into invoices (customer_id, customer_name, customer_mobile, invoice_type, status, payment_status, subtotal, discount, gst_amount, round_off, grand_total, amount_paid, outstanding_balance, silver_rate, notes, source, shopify_order_id, salesperson_id, confirmed_at, confirmed_by)
+       values ($1,$2,$3,'Tax Invoice','Unpaid','Unpaid',$4,$5,$6,$7,$8,0,$8,$9,$10,$11,$12,$13,now(),$14) returning *`,
+      [order.customer_id, customerResult.rows[0].name, customerResult.rows[0].mobile, Number(order.subtotal), Number(order.discount), Number(order.gst_amount), Number(order.round_off), Number(order.grand_total), Number(order.silver_rate), order.notes, order.source, order.shopify_order_id ?? null, req.auth?.userId ?? null, req.auth?.userId ?? null],
     );
     const invoice = invoiceResult.rows[0];
     for (const item of itemsResult.rows) {
@@ -649,7 +775,7 @@ salesRouter.post("/api/sales/orders/:id/convert", authenticate, requirePermissio
           const updated = await client.query("update products set stock_qty = stock_qty - $1, sold_qty = sold_qty + $1, stock_updated_at = now() where id = $2 returning stock_qty", [item.quantity, item.product_id]);
           await client.query("insert into stock_movements (product_id, movement_type, quantity_change, resulting_qty, reference, reference_type, created_by) values ($1, 'Sale', $2, $3, $4, 'Invoice', $5)", [item.product_id, -item.quantity, updated.rows[0].stock_qty, invoice.invoice_number, req.auth?.userId ?? null]);
         } else {
-          throw new Error(`Insufficient stock or inactive product for ${item.name}`);
+          throw badRequest(`Insufficient stock or inactive product for ${item.name}`);
         }
       }
     }

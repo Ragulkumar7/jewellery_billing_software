@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CalendarDays, ChevronDown, Eye, FileText, Plus, Printer, Search,
   TrendingUp, Wallet, ShoppingCart, Receipt, X, Ban, RotateCcw, PauseCircle,
@@ -11,6 +11,7 @@ import { importShopifyCustomer, searchCustomers, type CustomerSelection } from '
 import { Badge, EmptyState, Panel, statusColor } from '@/components/ui';
 import { API_URL, api } from '@/lib/api';
 import { useSilverRate } from '@/lib/silver-rate-context';
+import { loadRazorpayCheckout, type RazorpayCheckoutResponse } from '@/lib/razorpay';
 
 type Permissions = string[];
 
@@ -45,9 +46,11 @@ export type SalesInvoice = {
 
 type InvoiceDetailData = { invoice: SalesInvoice; items: InvoiceItemRow[]; payments: Payment[] };
 type InvoiceItemRow = { id: string; product_id: string | null; sku: string | null; name: string; purity: string | null; gross_weight: number; net_weight: number; stone_weight: number; silver_rate: number; making_charge: number; stone_charge: number; other_charge: number; gst_rate: number; quantity: number; unit_price: number; line_total: number };
+type RazorpayOrderData = { keyId: string; orderId: string; amountPaise: number; currency?: string; invoiceNumber?: string };
 
 export default function SalesInvoices({ permissions, onNavigate }: { permissions: Permissions; onNavigate: (v: string) => void }) {
   const [view, setView] = useState<'list' | 'create' | 'detail'>('list');
+  const [autoPayRzp, setAutoPayRzp] = useState(false);
   const [invoices, setInvoices] = useState<SalesInvoice[]>([]);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('All');
@@ -88,8 +91,8 @@ export default function SalesInvoices({ permissions, onNavigate }: { permissions
     return { todaySales, monthSales, outstanding, paid, draft, cancelled, totalRev, avg, count: invoices.length };
   }, [invoices]);
 
-  if (view === 'create') return <CreateInvoice permissions={permissions} onBack={() => { setView('list'); load(); }} onView={(d) => { setSelected(d); setView('detail'); }} />;
-  if (view === 'detail' && selected) return <InvoiceDetail permissions={permissions} data={selected} onBack={() => { setView('list'); load(); }} onRefresh={(d) => setSelected(d)} />;
+  if (view === 'create') return <CreateInvoice permissions={permissions} onBack={() => { setView('list'); load(); }} onView={(d, autoPay) => { setSelected(d); setAutoPayRzp(Boolean(autoPay)); setView('detail'); }} />;
+  if (view === 'detail' && selected) return <InvoiceDetail permissions={permissions} data={selected} autoPayRzp={autoPayRzp} onBack={() => { setView('list'); load(); setAutoPayRzp(false); }} onRefresh={(d) => setSelected(d)} />;
 
   return (
     <div className="space-y-3">
@@ -180,7 +183,7 @@ export default function SalesInvoices({ permissions, onNavigate }: { permissions
 
 // ---------------- Create invoice (with held bills) ----------------
 
-function CreateInvoice({ permissions, onBack, onView }: { permissions: Permissions; onBack: () => void; onView: (d: InvoiceDetailData) => void }) {
+function CreateInvoice({ permissions, onBack, onView }: { permissions: Permissions; onBack: () => void; onView: (d: InvoiceDetailData, autoPayRzp?: boolean) => void }) {
   const [products, setProducts] = useState<Product[]>([]);
   const [customers, setCustomers] = useState<CustomerSelection[]>([]);
   const [cart, setCart] = useState<CartItem[]>([]);
@@ -225,9 +228,13 @@ function CreateInvoice({ permissions, onBack, onView }: { permissions: Permissio
   }, [customers, custSearch]);
 
   useEffect(() => {
-    if (amountPaid === 0 && cart.length > 0) setAmountPaid(totals.grandTotal);
+    if (cart.length === 0) return;
+    // Online payment charges the full outstanding at the gateway — never a
+    // pre-recorded cash amount.
+    if (payMethod === 'Razorpay') { setAmountPaid(0); return; }
+    if (amountPaid === 0) setAmountPaid(totals.grandTotal);
     /* eslint-disable-next-line react-hooks/exhaustive-deps */
-  }, [cart.length, totals.grandTotal]);
+  }, [cart.length, totals.grandTotal, payMethod]);
 
   useEffect(() => { setCart((prev) => prev.map((i) => ({ ...i, silver_rate: effectiveRate }))); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [effectiveRate]);
 
@@ -280,11 +287,15 @@ function CreateInvoice({ permissions, onBack, onView }: { permissions: Permissio
   async function save(draft: boolean) {
     if (cart.length === 0) return;
     if (!customer) { setToast('Select a customer before saving the invoice'); return; }
+    if (!draft && cart.some((i) => i.priceOverride !== undefined)) { setToast('Price override is only allowed for draft invoices. Use an adjustment/credit note workflow for finalized invoices.'); return; }
     if (draft && !can('sales.invoice.create')) { setToast('You do not have permission to create invoices'); return; }
     if (!draft && !can('sales.invoice.confirm')) { setToast('You do not have permission to confirm invoices'); return; }
     if (discount > 0 && !can('sales.invoice.discount')) { setToast('You do not have permission to apply discounts'); return; }
-    if (!draft && amountPaid > 0 && !can('sales.invoice.record_payment')) { setToast('You do not have permission to record payments'); return; }
-    setBusy(draft ? 'draft' : 'save');
+    const online = payMethod === 'Razorpay';
+    const collectNow = draft || online ? 0 : amountPaid;
+    if (!draft && !online && collectNow > 0 && !can('sales.invoice.record_payment')) { setToast('You do not have permission to record payments'); return; }
+    if (!draft && online && !can('sales.invoice.record_payment')) { setToast('You do not have permission to collect Razorpay payments'); return; }
+    setBusy(draft ? 'draft' : online ? 'rzp-create' : 'save');
     try {
       const lines = totals.lines.map((l) => ({
         productId: l.product_id,
@@ -294,17 +305,29 @@ function CreateInvoice({ permissions, onBack, onView }: { permissions: Permissio
       const payload = {
         customerId: customer.id,
         invoiceType,
-        paymentMethod: payMethod,
+        paymentMethod: online ? 'Razorpay' : payMethod,
         discount,
         silverRate: effectiveRate,
         notes: notes || null,
         draft,
         source: 'Internal',
-        amountPaid: draft ? 0 : amountPaid,
+        amountPaid: collectNow,
         lines,
       };
       const invoice = await api<SalesInvoice>('/api/sales/invoices', { method: 'POST', body: JSON.stringify(payload) });
-      setToast(draft ? `Draft ${invoice.invoice_number} saved` : `Invoice ${invoice.invoice_number} confirmed`);
+      if (draft) {
+        setToast(`Draft ${invoice.invoice_number} saved`);
+        setTimeout(() => onBack(), 900);
+        return;
+      }
+      if (online) {
+        // Load the freshly created invoice and open Razorpay Checkout for it.
+        setToast(`Invoice ${invoice.invoice_number} confirmed — opening Razorpay…`);
+        const detail = await api<InvoiceDetailData>(`/api/sales/invoices/${invoice.id}`);
+        onView(detail, true);
+        return;
+      }
+      setToast(`Invoice ${invoice.invoice_number} confirmed`);
       setTimeout(() => onBack(), 900);
     } catch (error) {
       setToast('Error: ' + (error instanceof Error ? error.message : 'Unable to save invoice'));
@@ -400,14 +423,15 @@ function CreateInvoice({ permissions, onBack, onView }: { permissions: Permissio
               <div className="flex justify-between text-slate-500"><span>Round Off</span><span>{inr(totals.roundOff)}</span></div>
               <div className="flex justify-between border-t border-slate-100 pt-2 text-sm font-bold"><span>Grand Total</span><span className="text-[#5419b5]">{inr(totals.grandTotal)}</span></div>
               <div className="pt-1"><label className="text-[9px] font-bold uppercase text-slate-400">Payment Method</label>
-                <div className="mt-1 grid grid-cols-3 gap-1">{['Cash', 'UPI', 'Card', 'Bank', 'Cheque', 'Credit'].map((m) => <button key={m} onClick={() => setPayMethod(m)} className={`rounded py-1.5 text-[9px] font-bold ${payMethod === m ? 'bg-[#4714a1] text-white' : 'bg-slate-100 text-slate-600'}`}>{m}</button>)}</div>
+                <div className="mt-1 grid grid-cols-4 gap-1">{['Cash', 'UPI', 'Card', 'Bank', 'Cheque', 'Credit', 'Razorpay'].map((m) => <button key={m} onClick={() => setPayMethod(m)} className={`rounded py-1.5 text-[9px] font-bold ${payMethod === m ? 'bg-[#4714a1] text-white' : 'bg-slate-100 text-slate-600'}`}>{m}</button>)}</div>
+                {payMethod === 'Razorpay' && <p className="mt-1 text-[9px] text-[#6f39bd]">Confirm opens Razorpay Checkout to collect the full {inr(totals.grandTotal)} online.</p>}
               </div>
-              <div className="flex items-center justify-between pt-1"><span className="text-slate-500">Amount Paid</span><input type="number" value={amountPaid || ''} onChange={(e) => setAmountPaid(+e.target.value)} className="w-24 rounded border border-slate-200 px-2 py-0.5 text-right font-bold outline-none" /></div>
+              <div className="flex items-center justify-between pt-1"><span className="text-slate-500">Amount Paid</span><input type="number" value={payMethod === 'Razorpay' ? 0 : amountPaid || ''} disabled={payMethod === 'Razorpay'} onChange={(e) => setAmountPaid(+e.target.value)} className="w-24 rounded border border-slate-200 px-2 py-0.5 text-right font-bold outline-none disabled:bg-slate-50" /></div>
               {change > 0 && <div className="flex justify-between text-[11px]"><span className="text-emerald-600">Change Return</span><span className="font-bold text-emerald-600">{inr(change)}</span></div>}
               <textarea value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Notes / remarks..." className="mt-1 w-full rounded-md border border-slate-200 px-2 py-1.5 text-[10px] outline-none" rows={2} />
             </div>
             <div className="grid grid-cols-2 gap-2 border-t border-slate-100 p-3">
-              <button onClick={() => save(false)} disabled={!!busy} className="flex items-center justify-center gap-1.5 rounded-md bg-emerald-500 py-2.5 text-[11px] font-bold text-white hover:bg-emerald-600 disabled:opacity-50"><CreditCard size={14}/>{busy === 'save' ? 'Saving...' : 'Confirm & Save'}</button>
+              <button onClick={() => save(false)} disabled={!!busy} className="flex items-center justify-center gap-1.5 rounded-md bg-emerald-500 py-2.5 text-[11px] font-bold text-white hover:bg-emerald-600 disabled:opacity-50"><CreditCard size={14}/>{busy === 'save' ? 'Saving...' : busy === 'rzp-create' ? 'Confirming…' : 'Confirm & Save'}</button>
               <button onClick={() => save(true)} disabled={!!busy} className="flex items-center justify-center gap-1.5 rounded-md bg-orange-50 py-2.5 text-[10px] font-bold text-orange-600 hover:bg-orange-100 disabled:opacity-50"><FileText size={14}/>{busy === 'draft' ? 'Saving...' : 'Save as Draft'}</button>
             </div>
           </div>
@@ -470,10 +494,11 @@ function CreateInvoice({ permissions, onBack, onView }: { permissions: Permissio
 
 // ---------------- Invoice detail ----------------
 
-function InvoiceDetail({ permissions, data, onBack, onRefresh }: { permissions: Permissions; data: InvoiceDetailData; onBack: () => void; onRefresh: (d: InvoiceDetailData) => void }) {
+function InvoiceDetail({ permissions, data, autoPayRzp, onBack, onRefresh }: { permissions: Permissions; data: InvoiceDetailData; autoPayRzp?: boolean; onBack: () => void; onRefresh: (d: InvoiceDetailData) => void }) {
   const { invoice, items, payments } = data;
   const [toast, setToast] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const autoPayStarted = useRef(false);
   const [showPay, setShowPay] = useState(false);
   const [payAmount, setPayAmount] = useState(invoice.outstanding_balance);
   const [payMethod, setPayMethod] = useState('Cash');
@@ -485,6 +510,16 @@ function InvoiceDetail({ permissions, data, onBack, onRefresh }: { permissions: 
   const [overrideReason, setOverrideReason] = useState('');
 
   const can = (perm: string) => permissions.includes('*') || permissions.includes(perm);
+
+  // When the invoice was just confirmed with the Razorpay method, jump straight
+  // into the online checkout instead of leaving the operator to click "Pay Online".
+  useEffect(() => {
+    if (!autoPayRzp || autoPayStarted.current) return;
+    if (['Draft', 'Cancelled', 'Returned'].includes(invoice.status) || Number(invoice.outstanding_balance) <= 0) return;
+    autoPayStarted.current = true;
+    void payOnline();
+    /* eslint-disable-next-line react-hooks/exhaustive-deps */
+  }, [autoPayRzp]);
 
   async function refresh() {
     try { onRefresh(await api<InvoiceDetailData>(`/api/sales/invoices/${invoice.id}`)); } catch { /* keep */ }
@@ -511,6 +546,61 @@ function InvoiceDetail({ permissions, data, onBack, onRefresh }: { permissions: 
       await refresh();
     } catch (error) { setToast('Error: ' + (error instanceof Error ? error.message : 'Unable to record payment')); }
     setBusy(null);
+  }
+
+  // Razorpay online payment (TEST mode). The backend creates the order and
+  // returns only the public key id + order id + server-computed amount. The
+  // checkout success callback is NOT trusted by itself — the backend verifies
+  // the signature and re-confirms the capture before recording anything.
+  async function payOnline() {
+    if (busy) return;
+    setBusy('rzp');
+    try {
+      const order = await api<RazorpayOrderData>('/api/razorpay/orders', { method: 'POST', body: JSON.stringify({ invoiceId: invoice.id }) });
+      setToast('Opening Razorpay…');
+      const Razorpay = await loadRazorpayCheckout();
+      const rzp = new Razorpay({
+        key: order.keyId,
+        amount: order.amountPaise,
+        currency: order.currency || 'INR',
+        name: 'Opal Line Jewelry',
+        description: `Invoice ${order.invoiceNumber}`,
+        order_id: order.orderId,
+        prefill: { name: invoice.customer_name, contact: invoice.customer_mobile || undefined },
+        theme: { color: '#4714a1' },
+        modal: {
+          ondismiss: () => {
+            // Checkout closed without a verified payment (cancelled or failed).
+            setBusy(null);
+            setToast('Payment cancelled');
+          },
+        },
+        handler: async (response: RazorpayCheckoutResponse) => {
+          try {
+            setBusy('rzp-verify');
+            const verified = await api<{ idempotentReplay?: boolean }>('/api/razorpay/payments/verify', {
+              method: 'POST',
+              body: JSON.stringify({
+                razorpay_order_id: response.razorpay_order_id,
+                razorpay_payment_id: response.razorpay_payment_id,
+                razorpay_signature: response.razorpay_signature,
+              }),
+            });
+            setToast(verified.idempotentReplay ? 'Payment already recorded' : 'Payment received');
+            await refresh();
+          } catch (error) {
+            setToast('Payment verification failed: ' + (error instanceof Error ? error.message : 'Unable to verify payment'));
+            await refresh();
+          } finally {
+            setBusy(null);
+          }
+        },
+      });
+      rzp.open();
+    } catch (error) {
+      setBusy(null);
+      setToast('Unable to start payment: ' + (error instanceof Error ? error.message : 'Razorpay is unavailable'));
+    }
   }
 
   async function cancelInvoice() {
@@ -567,7 +657,7 @@ function InvoiceDetail({ permissions, data, onBack, onRefresh }: { permissions: 
                   <td className="px-2 py-2">{it.quantity}</td>
                   <td className="px-2 py-2 font-bold">{inr(it.unit_price)}</td>
                   <td className="px-2 py-2 font-bold">{inr(it.line_total)}</td>
-                  <td className="px-2 py-2">{can('sales.invoice.price_override') && !['Cancelled', 'Returned'].includes(invoice.status) ? <button onClick={() => { setOverrideLine(it); setOverridePrice(String(it.unit_price)); setOverrideReason(''); setShowOverride(true); }} title="Override price" className="text-[#6f39bd] hover:underline"><Settings2 size={12}/></button> : null}</td>
+                  <td className="px-2 py-2">{can('sales.invoice.price_override') && invoice.status === 'Draft' ? <button onClick={() => { setOverrideLine(it); setOverridePrice(String(it.unit_price)); setOverrideReason(''); setShowOverride(true); }} title="Override price" className="text-[#6f39bd] hover:underline"><Settings2 size={12}/></button> : null}</td>
                 </tr>
               ))}
             </tbody>
@@ -594,11 +684,14 @@ function InvoiceDetail({ permissions, data, onBack, onRefresh }: { permissions: 
               {can('sales.invoice.record_payment') && !['Draft', 'Cancelled', 'Returned'].includes(invoice.status) && Number(invoice.outstanding_balance) > 0 && (
                 <button onClick={() => { setPayAmount(invoice.outstanding_balance); setShowPay(true); }} className="flex items-center justify-center gap-1.5 rounded-md bg-[#4714a1] py-2.5 text-[10px] font-bold text-white hover:bg-[#5419b5]"><CreditCard size={13}/> Record Payment</button>
               )}
+              {can('sales.invoice.record_payment') && !['Draft', 'Cancelled', 'Returned'].includes(invoice.status) && Number(invoice.outstanding_balance) > 0 && (
+                <button onClick={payOnline} disabled={busy === 'rzp' || busy === 'rzp-verify'} className="flex items-center justify-center gap-1.5 rounded-md border border-[#4714a1] py-2.5 text-[10px] font-bold text-[#4714a1] hover:bg-[#f4effc] disabled:opacity-50"><CreditCard size={13}/> {busy === 'rzp' ? 'Opening…' : busy === 'rzp-verify' ? 'Verifying…' : 'Pay Online'}</button>
+              )}
               {can('sales.invoice.cancel') && !['Draft', 'Cancelled', 'Returned'].includes(invoice.status) && (
                 <button onClick={() => setShowCancel(true)} className="flex items-center justify-center gap-1.5 rounded-md border border-red-200 py-2.5 text-[10px] font-bold text-red-600 hover:bg-red-50"><Ban size={13}/> Cancel</button>
               )}
               <button onClick={() => window.open(`${API_URL}/api/sales/invoices/${invoice.id}/print`, '_blank')} className="flex items-center justify-center gap-1.5 rounded-md border border-slate-200 py-2.5 text-[10px] font-semibold text-slate-600 hover:bg-slate-50"><Printer size={13}/> Print</button>
-              {can('sales.invoice.price_override') && !['Cancelled', 'Returned'].includes(invoice.status) && items.length > 0 && (
+              {can('sales.invoice.price_override') && invoice.status === 'Draft' && items.length > 0 && (
                 <button onClick={() => { setOverrideLine(items[0]); setOverridePrice(String(items[0].unit_price)); setOverrideReason(''); setShowOverride(true); }} className="flex items-center justify-center gap-1.5 rounded-md border border-slate-200 py-2.5 text-[10px] font-semibold text-slate-600 hover:bg-slate-50"><Settings2 size={13}/> Price Override</button>
               )}
               {can('sales.invoice.return') && invoice.status === 'Paid' && (

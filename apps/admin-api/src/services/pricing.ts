@@ -5,9 +5,9 @@
 // everywhere. The ERP owns pricing; Shopify never computes our prices.
 
 // All money is rounded to 2 decimal places using the same policy.
-export function round2(n: number): number {
-  return Math.round((n + Number.EPSILON) * 100) / 100;
-}
+import { round2 } from "./finance.js";
+
+export { round2 };
 
 // The product attributes the pricing engine needs. Only these fields
 // participate in price derivation.
@@ -43,6 +43,24 @@ export async function getCurrentSilverRate(client: Queryable): Promise<number | 
   if (rate === null || rate === undefined || rate === '') return null;
   const numeric = Number(rate);
   return isSilverRateValid(numeric) ? numeric : null;
+}
+
+// Tolerance when comparing a client-supplied silver rate against the
+// configured rate (½ paise on a per-gram rate absorbs JSON/float noise).
+export const SILVER_RATE_EPSILON = 0.005;
+
+// Backend-authority rule (regression for DEFECT-10A-02): any caller may bill
+// at the currently configured rate; billing at a DIFFERENT rate is a price
+// deviation and requires the price-override permission. The server never
+// silently trusts a client-supplied silver rate.
+export function silverRateAllowed(
+  requested: number | null | undefined,
+  configured: number | null,
+  canOverride: boolean,
+): boolean {
+  if (!isSilverRateValid(requested)) return false;
+  if (canOverride) return true;
+  return configured !== null && Math.abs(requested - configured) <= SILVER_RATE_EPSILON;
 }
 
 // ---------------------------------------------------------------------------

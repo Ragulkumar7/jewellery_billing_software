@@ -4,6 +4,7 @@ import { Download, Printer, FileText, Percent, TrendingUp, ArrowUpRight, ArrowDo
 import { api } from '@/lib/api';
 import { inr } from '@/lib/currency';
 import { Panel, EmptyState } from '@/components/ui';
+import { downloadCsv } from '@/lib/report-utils';
 
 type GstReportResponse = {
   summary: {
@@ -77,8 +78,11 @@ export default function GstReport({ permissions }: { permissions: string[] }) {
           <input type="date" value={fromDate} onChange={(e) => setFromDate(e.target.value)} className="h-8 rounded-md border border-slate-200 px-2 text-[10px] outline-none" />
           <input type="date" value={toDate} onChange={(e) => setToDate(e.target.value)} className="h-8 rounded-md border border-slate-200 px-2 text-[10px] outline-none" />
           <button onClick={load} className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"><Download size={14} /> Generate</button>
-          {can('reports.gst.export') && <><button className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"><Printer size={14} /> Print</button>
-          <button className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"><Download size={14} /> Export</button></>}
+          {can('reports.gst.export') && <><button onClick={() => window.print()} className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"><Printer size={14} /> Print</button>
+          <button onClick={() => downloadCsv('gst-report.csv', ['Type', 'Number', 'Date', 'Party', 'Taxable', 'GST', 'Total'], [
+            ...data.sales.map((s) => ['Sales', s.invoice_number, s.invoice_date, s.party, s.taxable_value, s.gst_amount, s.grand_total] as (string | number)[]),
+            ...data.purchases.map((p) => ['Purchase', p.pi_number, p.pi_date, p.party, p.taxable_value, p.gst_amount, p.grand_total] as (string | number)[]),
+          ])} className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"><Download size={14} /> Export</button></>}
         </div>
       </div>
 

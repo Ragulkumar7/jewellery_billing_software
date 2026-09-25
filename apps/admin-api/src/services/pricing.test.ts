@@ -8,6 +8,8 @@ import {
   calculateFinalPrice,
   isSilverRateValid,
   getCurrentSilverRate,
+  silverRateAllowed,
+  SILVER_RATE_EPSILON,
   type PriceComponents,
 } from './pricing.js';
 
@@ -126,4 +128,41 @@ test('never returns the deprecated 92.8 fallback implicitly', async () => {
   // The engine only returns what is actually configured; absence is null.
   assert.equal(await getCurrentSilverRate(clientWith(undefined)), null);
   assert.equal(await getCurrentSilverRate(clientWith(null)), null);
+});
+
+// ---------------------------------------------------------------------------
+// silverRateAllowed — backend authority over client-supplied silver rates
+// (DEFECT-10A-02 regression: the server never trusts a deviating rate
+// without the price-override permission)
+// ---------------------------------------------------------------------------
+test('billing at the configured rate is always allowed', () => {
+  assert.equal(silverRateAllowed(290, 290, false), true);
+  assert.equal(silverRateAllowed(290, 290, true), true);
+});
+
+test('rates within epsilon of the configured rate are allowed', () => {
+  assert.equal(silverRateAllowed(290 + SILVER_RATE_EPSILON / 2, 290, false), true);
+  assert.equal(silverRateAllowed(290 - SILVER_RATE_EPSILON / 2, 290, false), true);
+});
+
+test('a deviating rate is rejected without price_override', () => {
+  assert.equal(silverRateAllowed(1, 290, false), false);
+  assert.equal(silverRateAllowed(300, 290, false), false);
+});
+
+test('a deviating rate is honored when the caller has price_override', () => {
+  assert.equal(silverRateAllowed(1, 290, true), true);
+  assert.equal(silverRateAllowed(300, 290, true), true);
+});
+
+test('is rejected when no configured rate exists and no override', () => {
+  assert.equal(silverRateAllowed(290, null, false), false);
+});
+
+test('is rejected for invalid/absent requested rates', () => {
+  assert.equal(silverRateAllowed(null, 290, false), false);
+  assert.equal(silverRateAllowed(undefined, 290, false), false);
+  assert.equal(silverRateAllowed(NaN, 290, false), false);
+  assert.equal(silverRateAllowed(0, 290, false), false);
+  assert.equal(silverRateAllowed(-5, 290, true), false);
 });

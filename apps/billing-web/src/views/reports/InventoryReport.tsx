@@ -4,6 +4,7 @@ import { Search, Download, Printer, Eye, Package, TrendingUp, AlertTriangle, Box
 import { api } from '@/lib/api';
 import { inr } from '@/lib/currency';
 import { Badge, EmptyState, Panel } from '@/components/ui';
+import { downloadCsv } from '@/lib/report-utils';
 
 type InventoryResponse = {
   silverRate: number;
@@ -136,8 +137,8 @@ export default function InventoryReport({ permissions, onNavigate }: { permissio
           <select value={catFilter} onChange={(e) => setCatFilter(e.target.value)} className="h-8 rounded-md border border-slate-200 px-2 text-[11px] outline-none"><option>All</option>{categories.map((c) => <option key={c}>{c}</option>)}</select>
           <select value={stockFilter} onChange={(e) => setStockFilter(e.target.value)} className="h-8 rounded-md border border-slate-200 px-2 text-[11px] outline-none">{['All', 'In Stock', 'Low Stock', 'Out of Stock'].map((s) => <option key={s}>{s}</option>)}</select>
           <button onClick={load} className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"><Download size={14} /> Generate</button>
-          {can('reports.inventory.export') && <><button className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"><Printer size={14} /> Print</button>
-          <button className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"><Download size={14} /> Export</button></>}
+          {can('reports.inventory.export') && <><button onClick={() => window.print()} className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"><Printer size={14} /> Print</button>
+          <button onClick={() => downloadCsv('inventory-report.csv', ['SKU', 'Product', 'Category', 'Purity', 'Net Wt', 'Opening', 'Purchased', 'Sold', 'Returned', 'Adjusted', 'Closing', 'Min Qty', 'Value'], filtered.map((p) => [p.sku, p.name, p.category, p.purity, p.netWeight, p.opening, p.purchased, p.sold, p.returned, p.adjusted, p.closing, p.minStock, p.value] as (string | number)[]))} className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"><Download size={14} /> Export</button></>}
         </div>
       </div>
 

@@ -326,10 +326,10 @@ function ProductDetail({ product: initialProduct, onBack, onEdit }: { product: P
 function ProductForm({ product, onClose, onSaved }: { product: Product | null; onClose: () => void; onSaved: () => void }) {
   const [form, setForm] = useState({
     name: product?.name || '', sku: product?.sku || '', barcode: product?.barcode || '', category: product?.category || 'Silver',
-    collection: product?.collection || '', purity: product?.purity || '92.5', hallmark: product?.hallmark || '',
+    collection: product?.collection || '', purity: '92.5', hallmark: product?.hallmark || '',
     gross_weight: product?.gross_weight || 0, net_weight: product?.net_weight || 0, stone_weight: product?.stone_weight || 0,
     making_charge: product?.making_charge || 0, stone_charge: product?.stone_charge || 0, other_charge: product?.other_charge || 0,
-    gst_rate: product?.gst_rate || 3, stock_qty: product?.stock_qty || 0, min_stock_qty: product?.min_stock_qty || 5,
+    gst_rate: 3, stock_qty: product?.stock_qty || 0, min_stock_qty: product?.min_stock_qty || 5,
     status: product?.status || 'Active',
     description: product?.description || '',
     seo_title: product?.seo_title || '',
@@ -398,7 +398,13 @@ function ProductForm({ product, onClose, onSaved }: { product: Product | null; o
         <div className="space-y-3">
           <div className="grid grid-cols-2 gap-3">{field('name', 'Product Name *')}{field('sku', 'SKU *')}</div>
           <div className="grid grid-cols-3 gap-3">{field('barcode', 'Barcode')}{field('category', 'Category')}{field('collection', 'Collection')}</div>
-          <div className="grid grid-cols-3 gap-3">{field('purity', 'Purity')}{field('hallmark', 'Hallmark Info')}{field('gst_rate', 'GST Rate %', 'number')}</div>
+          <div className="grid grid-cols-3 gap-3">
+            <div><label className="text-[9px] font-bold uppercase text-slate-400">Purity</label>
+              <div className="mt-1 flex h-9 items-center rounded-md border border-slate-200 bg-slate-50 px-3 text-[11px] text-slate-700">92.5 (Sterling Silver)</div></div>
+            {field('hallmark', 'Hallmark Info')}
+            <div><label className="text-[9px] font-bold uppercase text-slate-400">GST Rate %</label>
+              <div className="mt-1 flex h-9 items-center rounded-md border border-slate-200 bg-slate-50 px-3 text-[11px] text-slate-700">3%</div></div>
+          </div>
           <div className="grid grid-cols-3 gap-3">{field('gross_weight', 'Gross Weight (g)', 'number')}{field('net_weight', 'Net Weight (g)', 'number')}{field('stone_weight', 'Stone Weight (g)', 'number')}</div>
           <div className="grid grid-cols-3 gap-3">{field('making_charge', 'Making Charge', 'number')}{field('stone_charge', 'Stone Charge', 'number')}{field('other_charge', 'Other Charges', 'number')}</div>
           <div className="grid grid-cols-3 gap-3">{field('stock_qty', 'Stock Qty', 'number')}{field('min_stock_qty', 'Min Stock Level', 'number')}

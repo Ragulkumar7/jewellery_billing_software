@@ -157,6 +157,7 @@ function CreateReturn({ onBack }: { onBack: () => void }) {
   const [refundType, setRefundType] = useState('Refund');
   const [reason, setReason] = useState('');
   const [toast, setToast] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => { loadInvoices(); }, []);
   async function loadInvoices() {
@@ -179,39 +180,48 @@ function CreateReturn({ onBack }: { onBack: () => void }) {
   }, [invoices, search]);
 
   const selectedItems = invItems.filter((it) => (returnQtys[it.id] || 0) > 0);
-  const returnSubtotal = selectedItems.reduce((s, it) => s + it.unit_price * (returnQtys[it.id] || 0), 0);
-  const returnGst = selectedItems.reduce((s, it) => s + it.unit_price * (returnQtys[it.id] || 0) * (it.gst_rate / 100), 0);
+  const invoiceDiscount = selectedInv?.discount || 0;
+  const invoiceGross = (selectedInv?.subtotal || 0) + invoiceDiscount;
+  const grossSubtotal = selectedItems.reduce((s, it) => s + it.unit_price * (returnQtys[it.id] || 0), 0);
+  const discountShare = invoiceGross > 0 ? invoiceDiscount * grossSubtotal / invoiceGross : 0;
+  let returnSubtotal = 0;
+  let returnGst = 0;
+  for (const it of selectedItems) {
+    const qty = returnQtys[it.id] || 0;
+    const lineTotal = Math.round((it.unit_price * qty) * 100) / 100;
+    const alloc = grossSubtotal > 0 ? Math.round((discountShare * lineTotal / grossSubtotal) * 100) / 100 : 0;
+    const taxable = Math.round((lineTotal - alloc) * 100) / 100;
+    returnSubtotal += taxable;
+    returnGst += Math.round((taxable * (it.gst_rate / 100)) * 100) / 100;
+  }
+  returnSubtotal = Math.round(returnSubtotal * 100) / 100;
+  returnGst = Math.round(returnGst * 100) / 100;
   const returnTotal = Math.round(returnSubtotal + returnGst);
-  const isFull = selectedItems.length === invItems.length && invItems.length > 0;
+  const isFull = invItems.length > 0 && invItems.every((it) => (returnQtys[it.id] || 0) >= it.quantity);
 
   async function processReturn() {
-    if (!selectedInv || selectedItems.length === 0) return;
+    if (!selectedInv || selectedItems.length === 0 || submitting) return;
+    setSubmitting(true);
+    setToast(null);
     const payload = {
       invoiceId: selectedInv.id,
-      returnType: isFull ? 'Full' : 'Partial',
       refundType,
       customerId: selectedInv.customer_id,
       customerName: selectedInv.customer_name,
       reason,
-      subtotal: returnSubtotal,
-      gstAmount: returnGst,
-      grandTotal: returnTotal,
+      idempotencyKey: crypto.randomUUID(),
       items: selectedItems.map((it) => ({
         invoiceItemId: it.id,
-        productId: it.product_id,
-        sku: it.sku,
-        name: it.name,
         quantity: returnQtys[it.id],
-        unitPrice: it.unit_price,
-        lineTotal: it.unit_price * (returnQtys[it.id] || 0),
       })),
     };
     try {
-      const created = await api<SalesReturn>('/api/sales/returns', { method: 'POST', body: JSON.stringify(payload) });
-      setToast(`Return ${created.return_number} processed`);
+      const created = await api<{ salesReturn: SalesReturn }>('/api/sales/returns', { method: 'POST', body: JSON.stringify(payload) });
+      setToast(`Return ${created.salesReturn.return_number} processed`);
       setTimeout(() => onBack(), 1500);
     } catch (e) {
       setToast('Error: ' + (e instanceof Error ? e.message : 'Unable to process return'));
+      setSubmitting(false);
     }
   }
 
@@ -242,15 +252,18 @@ function CreateReturn({ onBack }: { onBack: () => void }) {
               <table className="w-full text-[11px]">
                 <thead className="bg-slate-50 text-[9px] uppercase text-slate-400"><tr>{['Item', 'SKU', 'Qty', 'Price', 'Return Qty'].map((h) => <th key={h} className="px-3 py-2.5 text-left font-bold">{h}</th>)}</tr></thead>
                 <tbody>
-                  {invItems.map((it) => (
+                  {invItems.map((it) => {
+                    const maxReturn = Math.max(0, it.quantity - (it.already_returned || 0));
+                    return (
                     <tr key={it.id} className="border-t border-slate-50">
                       <td className="px-3 py-2.5 font-semibold">{it.name}</td>
                       <td className="px-3 py-2.5 text-slate-500">{it.sku}</td>
-                      <td className="px-3 py-2.5">{it.quantity}</td>
+                      <td className="px-3 py-2.5">{it.quantity}{it.already_returned ? <span className="ml-1 text-[9px] text-amber-600">({it.already_returned} returned)</span> : null}</td>
                       <td className="px-3 py-2.5 font-bold">{inr(it.unit_price)}</td>
-                      <td className="px-3 py-2.5"><input type="number" min={0} max={it.quantity} value={returnQtys[it.id] || ''} onChange={(e) => setReturnQtys({ ...returnQtys, [it.id]: Math.min(it.quantity, Math.max(0, +e.target.value)) })} className="h-7 w-16 rounded border border-slate-200 px-2 text-right outline-none focus:border-[#6f39bd]" placeholder="0" /></td>
+                      <td className="px-3 py-2.5"><input type="number" min={0} max={maxReturn} value={returnQtys[it.id] || ''} disabled={maxReturn <= 0} onChange={(e) => setReturnQtys({ ...returnQtys, [it.id]: Math.min(maxReturn, Math.max(0, +e.target.value)) })} className="h-7 w-16 rounded border border-slate-200 px-2 text-right outline-none focus:border-[#6f39bd] disabled:opacity-40" placeholder="0" /></td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -266,15 +279,17 @@ function CreateReturn({ onBack }: { onBack: () => void }) {
                 <textarea value={reason} onChange={(e) => setReason(e.target.value)} className="mt-1 w-full rounded-md border border-slate-200 px-2 py-1.5 text-[10px] outline-none" rows={2} placeholder="Return reason..." /></div>
               <div className="space-y-1.5 border-t border-slate-100 pt-2">
                 <div className="flex justify-between text-slate-500"><span>Items to Return</span><span>{selectedItems.length}</span></div>
+                <div className="flex justify-between text-slate-500"><span>Return Type</span><span>{isFull ? 'Full' : 'Partial'}</span></div>
                 <div className="flex justify-between text-slate-500"><span>Subtotal</span><span>{inr(returnSubtotal)}</span></div>
                 <div className="flex justify-between text-slate-500"><span>GST</span><span>{inr(returnGst)}</span></div>
                 <div className="flex justify-between border-t border-slate-100 pt-1.5 text-sm font-bold"><span>Refund Total</span><span className="text-[#5419b5]">{inr(returnTotal)}</span></div>
+                <p className="text-[9px] text-slate-400">Final prices and totals are recalculated server-side from the original invoice.</p>
               </div>
-              <button onClick={processReturn} disabled={selectedItems.length === 0} className="w-full rounded-md bg-emerald-500 py-2.5 text-[11px] font-bold text-white hover:bg-emerald-600 disabled:opacity-50">Process Return</button>
+              <button onClick={processReturn} disabled={selectedItems.length === 0 || submitting} className="w-full rounded-md bg-emerald-500 py-2.5 text-[11px] font-bold text-white hover:bg-emerald-600 disabled:opacity-50">{submitting ? 'Processing...' : 'Process Return'}</button>
             </div>
           </Panel>
           <Panel title="Info" icon={AlertCircle}>
-            <p className="text-[10px] text-slate-500">Returned items will be automatically added back to inventory. The original invoice status will be updated to "Returned" for full returns.</p>
+            <p className="text-[10px] text-slate-500">Returned items are added back to inventory with a "Sales Return" stock movement. Prices and totals are taken from the original invoice, and the server decides whether the return is Full or Partial. A cash refund is recorded only for the portion of the return value that exceeds the invoice's outstanding balance, which is reduced first.</p>
           </Panel>
         </div>
       </div>

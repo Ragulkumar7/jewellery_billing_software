@@ -13,6 +13,7 @@ import { purchasesRouter } from "./purchases.js";
 import { accountsRouter } from "./accounts.js";
 import { reportsRouter } from "./reports.js";
 import { returnsRouter } from "./returns.js";
+import { razorpayRouter } from "./razorpay.js";
 
 export const routes: RouterType = Router();
 
@@ -30,4 +31,5 @@ routes.use(purchasesRouter);
 routes.use(accountsRouter);
 routes.use(reportsRouter);
 routes.use(returnsRouter);
+routes.use(razorpayRouter);
 routes.use('/api/shopify/webhooks', shopifyWebhookRouter);

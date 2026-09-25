@@ -75,7 +75,7 @@ export default function GRNModule({ permissions }: { permissions: Permissions })
           ['Draft', String(draftCount), 'amber', FileText],
           ['Items Received', String(totalQty), 'blue', Boxes],
           ['Awaiting Approval', String(draftCount), 'orange', AlertTriangle],
-          ['Total Value', inr(grns.length * 28500), 'violet', ClipboardList],
+          ['Avg Items / GRN', grns.length ? (totalQty / grns.length).toFixed(1) : '0', 'violet', ClipboardList],
         ].map(([label, val, color, Icon]) => {
           const I = Icon as typeof Boxes;
           return <div key={label as string} className={`rounded-lg p-3 text-white shadow-sm bg-${color as string}`}><div className="mb-2 flex items-center justify-between"><span className="text-[9px] font-medium">{label as string}</span><I size={14}/></div><p className="text-sm font-bold">{val as string}</p></div>;
