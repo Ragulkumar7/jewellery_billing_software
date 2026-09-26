@@ -3,8 +3,12 @@ import { env } from "../src/config/index.js";
 
 // ---------------------------------------------------------------------------
 // Real-PG integration harness for the transaction-integrity invariants hardened
-// during Batch 3. Read-only: no writes, no DDL. Intended for a dev/staging
-// database — it refuses to run pointed at a production NODE_ENV.
+// during Batch 3, extended during Batch 9 with data-drift checks (customer /
+// supplier outstanding aggregates, payment-reconciliation conventions,
+// movement-type whitelist, sold_qty identity, stock chain consistency,
+// razorpay staleness, sync-log supersession, schema-migration sanity).
+// Read-only: no writes, no DDL. Intended for a dev/staging database — it
+// refuses to run pointed at a production NODE_ENV.
 //
 // Baseline: known historical / seeded-fixture anomalies are enumerated below
 // so the harness is green today and turns red only for NEW regressions.
@@ -67,6 +71,35 @@ const PAYMENT_LEDGER_BASELINE = new Set([
 // Pre-fix artifact (razorpay settle and the manual payment route now set both
 // columns together). Historical — report-only.
 const STATUS_MISMATCH_BASELINE = new Set(["SI-2026-1008", "SI-2026-1013", "SI-2026-1014", "SI-2026-1089"]);
+
+// Batch 9 baselines — all seeded-fixture / historical artifacts enumerated in
+// the Batch 9 deep audit, report-only. The harness stays green today and turns
+// red only for NEW anomalies.
+
+// Customers whose outstanding_balance differs from the sum of their invoiced
+// outstanding. Seeded UAT fixtures (direct SQL) whose stored balance equals a
+// single invoice's outstanding rather than the aggregate.
+const CUSTOMER_OUTSTANDING_BASELINE = new Set(["UAT Customer 10A", "Webhook Test"]);
+
+// Supplier whose outstanding_balance differs from the sum of PI outstanding.
+// Test Supplier Gold seeded with PIs never driven through the approve flow, so
+// the stored 0 never tracked TEST-PI-04's outstanding.
+const SUPPLIER_OUTSTANDING_BASELINE = new Set(["Test Supplier Gold"]);
+
+// Products whose sold_qty differs from the movement stream (sale − return−
+// cancellation). Direct-SQL seed backfills whose sold_qty was hand-set without
+// a matching movement history.
+const SOLD_QTY_BASELINE = new Set(["100", "101", "103", "104", "999", "TEST-001", "UAT-RING-10A"]);
+
+// Products whose stock_movements resulting_qty chain breaks (a movement's
+// resulting_qty ≠ previous resulting_qty + quantity_change). Same direct-SQL
+// seed backfill artifact.
+const STOCK_CHAIN_BASELINE = new Set(["0007", "100", "101", "103", "104", "999", "TEST-001", "UAT-RING-10A"]);
+
+// sync_logs Failed rows never superseded by a later Synced row for the same
+// (sync_type, entity_name). Both are Batch 3/4 media-test fixtures pushed
+// against a Shopify dev store that no longer resolves the uploaded file id.
+const SYNC_FAILURE_BASELINE = new Set(["nantha", "S2 Direct Verify"]);
 
 async function invoiceIdentity(): Promise<CheckResult> {
   const { rows } = await pool.query(
@@ -158,6 +191,181 @@ async function noNegativeStock(): Promise<CheckResult> {
   return { name: "stock-nonnegative", pass: rows.length === 0, detail: rows.length ? `negative resulting_qty on ${rows.length} product(s)` : "no negative resulting_qty in stock_movements" };
 }
 
+async function customerOutstandingAggregate(): Promise<CheckResult> {
+  const { rows } = await pool.query(`
+    select c.name, c.outstanding_balance::float8 as stored,
+           coalesce(sum(i.outstanding_balance)::float8, 0) as invoiced
+    from customers c
+    left join invoices i on i.customer_id = c.id and i.status not in ('Draft', 'Cancelled', 'Returned')
+    group by c.id, c.name, c.outstanding_balance
+    having abs(c.outstanding_balance - coalesce(sum(i.outstanding_balance)::float8, 0)) > ${eps}
+  `);
+  const violations = rows.filter((r) => !CUSTOMER_OUTSTANDING_BASELINE.has(r.name));
+  return {
+    name: "customer-outstanding-aggregate",
+    pass: violations.length === 0,
+    detail: violations.length ? `stored != invoices: ${violations.map((v) => `${v.name} (${v.stored}/${v.invoiced})`).join(", ")}` : (rows.length ? `${rows.length} seeded baseline customer(s) skipped` : "every customer outstanding_balance equals their invoiced outstanding"),
+  };
+}
+
+async function supplierOutstandingAggregate(): Promise<CheckResult> {
+  const { rows } = await pool.query(`
+    select s.name, s.outstanding_balance::float8 as stored,
+           coalesce(sum(pi.outstanding_balance)::float8, 0) as invoiced
+    from suppliers s
+    left join purchase_invoices pi on pi.supplier_id = s.id and pi.status not in ('Cancelled')
+    group by s.id, s.name, s.outstanding_balance
+    having abs(s.outstanding_balance - coalesce(sum(pi.outstanding_balance)::float8, 0)) > ${eps}
+  `);
+  const violations = rows.filter((r) => !SUPPLIER_OUTSTANDING_BASELINE.has(r.name));
+  return {
+    name: "supplier-outstanding-aggregate",
+    pass: violations.length === 0,
+    detail: violations.length ? `stored != PIs: ${violations.map((v) => `${v.name} (${v.stored}/${v.invoiced})`).join(", ")}` : (rows.length ? `${rows.length} seeded baseline supplier(s) skipped` : "every supplier outstanding_balance equals their PI outstanding"),
+  };
+}
+
+async function invoicePaymentReconciliation(): Promise<CheckResult> {
+  const { rows } = await pool.query(`
+    select i.invoice_number, i.amount_paid::float8 as paid,
+           coalesce(sum(case when p.direction in ('Incoming','In') and p.payment_type in ('Invoice Payment','Receipt','Advance Payment') then p.amount else 0 end)::float8, 0) as pay_total
+    from invoices i
+    left join payments p on p.reference = i.invoice_number and p.status = 'Completed'
+    where i.status not in ('Draft', 'Cancelled')
+    group by i.invoice_number, i.amount_paid
+    having abs(i.amount_paid - coalesce(sum(case when p.direction in ('Incoming','In') and p.payment_type in ('Invoice Payment','Receipt','Advance Payment') then p.amount else 0 end)::float8, 0)) > ${eps}
+  `);
+  return {
+    name: "invoice-payment-reconciliation",
+    pass: rows.length === 0,
+    detail: rows.length ? `amount_paid != payments: ${rows.map((v) => `${v.invoice_number} (${v.paid}/${v.pay_total})`).join(", ")}` : "every invoice amount_paid equals its incoming payments",
+  };
+}
+
+async function purchasePaymentReconciliation(): Promise<CheckResult> {
+  const { rows } = await pool.query(`
+    select pi.pi_number, pi.amount_paid::float8 as paid,
+           coalesce(sum(case when p.direction in ('Outgoing','Out') and p.payment_type in ('Supplier Payment','Payment') then p.amount else 0 end)::float8, 0) as pay_total
+    from purchase_invoices pi
+    left join payments p on p.reference = pi.pi_number and p.status = 'Completed'
+    where pi.status not in ('Draft', 'Cancelled')
+    group by pi.pi_number, pi.amount_paid
+    having abs(pi.amount_paid - coalesce(sum(case when p.direction in ('Outgoing','Out') and p.payment_type in ('Supplier Payment','Payment') then p.amount else 0 end)::float8, 0)) > ${eps}
+  `);
+  return {
+    name: "purchase-payment-reconciliation",
+    pass: rows.length === 0,
+    detail: rows.length ? `amount_paid != payments: ${rows.map((v) => `${v.pi_number} (${v.paid}/${v.pay_total})`).join(", ")}` : "every purchase invoice amount_paid equals its outgoing payments",
+  };
+}
+
+const KNOWN_MOVEMENT_TYPES = new Set(["Sale", "Purchase Receipt", "Purchase Return", "Sales Return", "Cancellation"]);
+
+async function movementTypeWhitelist(): Promise<CheckResult> {
+  const { rows } = await pool.query("select distinct movement_type from stock_movements");
+  const unknown = rows.map((r) => r.movement_type).filter((t) => !KNOWN_MOVEMENT_TYPES.has(t));
+  return {
+    name: "movement-type-whitelist",
+    pass: unknown.length === 0,
+    detail: unknown.length ? `unknown movement_type(s): ${unknown.join(", ")}` : `${rows.length} known movement_type value(s) in use`,
+  };
+}
+
+async function soldQtyIdentity(): Promise<CheckResult> {
+  const { rows } = await pool.query(`
+    select p.sku, p.sold_qty::float8 as sold,
+           coalesce(sum(case when sm.movement_type='Sale' then abs(sm.quantity_change) else 0 end),0)::float8 as sale_qty,
+           coalesce(sum(case when sm.movement_type='Sales Return' then abs(sm.quantity_change) else 0 end),0)::float8 as return_qty,
+           coalesce(sum(case when sm.movement_type='Cancellation' then abs(sm.quantity_change) else 0 end),0)::float8 as cancel_qty
+    from products p
+    left join stock_movements sm on sm.product_id = p.id
+    group by p.sku, p.sold_qty
+    having abs(p.sold_qty - (coalesce(sum(case when sm.movement_type='Sale' then abs(sm.quantity_change) else 0 end),0)
+                           - coalesce(sum(case when sm.movement_type='Sales Return' then abs(sm.quantity_change) else 0 end),0)
+                           - coalesce(sum(case when sm.movement_type='Cancellation' then abs(sm.quantity_change) else 0 end),0))) > ${eps}
+  `);
+  const violations = rows.filter((r) => !SOLD_QTY_BASELINE.has(r.sku));
+  return {
+    name: "sold-qty-identity",
+    pass: violations.length === 0,
+    detail: violations.length ? `sold != sale−return−cancel: ${violations.map((v) => `${v.sku} (${v.sold}/${v.sale_qty}/${v.return_qty}/${v.cancel_qty})`).join(", ")}` : (rows.length ? `${rows.length} seeded baseline SKU(s) skipped` : "every product sold_qty equals its sale−return−cancel movement stream"),
+  };
+}
+
+async function stockChainConsistency(): Promise<CheckResult> {
+  const { rows } = await pool.query(`
+    with ordered as (
+      select product_id, quantity_change::float8 as qty, resulting_qty::float8 as resulting,
+             lag(resulting_qty) over (partition by product_id order by created_at, id) as prev_resulting
+      from stock_movements
+    )
+    select p.sku, o.qty, o.resulting, o.prev_resulting
+    from ordered o join products p on p.id = o.product_id
+    where o.prev_resulting is not null
+      and abs(o.resulting - (o.prev_resulting + o.qty)) > ${eps}
+  `);
+  const violations = rows.filter((r) => !STOCK_CHAIN_BASELINE.has(r.sku));
+  const flagged = violations.map((v) => `${v.sku} prev=${v.prev_resulting} qty=${v.qty} -> ${v.resulting}`);
+  return {
+    name: "stock-chain-consistency",
+    pass: violations.length === 0,
+    detail: flagged.length ? flagged.join(" | ") : (rows.length ? `${rows.length} seeded baseline movement(s) skipped` : "every resulting_qty equals previous resulting_qty + quantity_change"),
+  };
+}
+
+async function razorpayNoStaleCreated(): Promise<CheckResult> {
+  const { rows } = await pool.query(
+    "select razorpay_order_id, status, created_at from razorpay_orders where status = 'Created'",
+  );
+  return {
+    name: "razorpay-no-stale-created",
+    pass: rows.length === 0,
+    detail: rows.length ? `stale Created order(s): ${rows.map((v) => `${v.razorpay_order_id} (${v.created_at.toISOString()})`).join(", ")}` : "no razorpay order stuck in Created",
+  };
+}
+
+async function syncLogUnsupersededFailures(): Promise<CheckResult> {
+  const { rows } = await pool.query(`
+    select f.sync_type, f.entity_name, f.created_at::date as failed_at
+    from sync_logs f
+    where f.status = 'Failed'
+      and not exists (
+        select 1 from sync_logs s
+        where s.sync_type = f.sync_type and s.entity_name = f.entity_name
+          and s.status = 'Synced' and s.created_at > f.created_at
+      )
+    order by f.entity_name
+  `);
+  const violations = rows.filter((r) => !SYNC_FAILURE_BASELINE.has(r.entity_name));
+  return {
+    name: "sync-log-unsuperseded-failures",
+    pass: violations.length === 0,
+    detail: violations.length ? `Failed w/o later Synced: ${violations.map((v) => `${v.sync_type}[${v.entity_name}]`).join(", ")}` : (rows.length ? `${rows.length} seeded baseline sync failure(s) skipped` : "every Failed sync_log is superseded by a later Synced row"),
+  };
+}
+
+async function schemaMigrationSanity(): Promise<CheckResult> {
+  const { rows } = await pool.query("select filename from schema_migrations order by filename");
+  const names = rows.map((r) => r.filename);
+  const dups = names.filter((n, i) => names.indexOf(n) !== i);
+  const badPrefix = names.filter((n) => !/^\d{3}_/.test(n));
+  const applied = new Set(names.map((n) => n.slice(0, 3)));
+  const gaps: string[] = [];
+  if (applied.size) {
+    const maxP = Math.max(...[...applied].map((p) => Number(p)));
+    for (let p = 1; p <= maxP; p++) {
+      const pad = String(p).padStart(3, "0");
+      if (!applied.has(pad)) gaps.push(pad);
+    }
+  }
+  const problems = [...dups.map((n) => `duplicate ${n}`), ...badPrefix.map((n) => `bad prefix ${n}`), ...gaps.map((g) => `gap before ${g}`)];
+  return {
+    name: "schema-migration-sanity",
+    pass: problems.length === 0,
+    detail: problems.length ? problems.join(", ") : `${names.length} migrations applied contiguously (001..${String(Math.max(...[...applied].map((p) => Number(p)))).padStart(3, "0")})`,
+  };
+}
+
 async function main() {
   try {
     results.push(await invoiceIdentity());
@@ -166,6 +374,16 @@ async function main() {
     results.push(await invoiceStatusSync());
     results.push(await noOrphans());
     results.push(await noNegativeStock());
+    results.push(await customerOutstandingAggregate());
+    results.push(await supplierOutstandingAggregate());
+    results.push(await invoicePaymentReconciliation());
+    results.push(await purchasePaymentReconciliation());
+    results.push(await movementTypeWhitelist());
+    results.push(await soldQtyIdentity());
+    results.push(await stockChainConsistency());
+    results.push(await razorpayNoStaleCreated());
+    results.push(await syncLogUnsupersededFailures());
+    results.push(await schemaMigrationSanity());
   } finally {
     await pool.end();
   }
