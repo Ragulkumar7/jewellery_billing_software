@@ -33,3 +33,51 @@ test("B8 regression: GET /api/users/:id/sessions is bounded by a clamped limit",
   );
   assert.match(sessionsRoute, /limit \$2/, "the sessions query must be parameterized with the clamped LIMIT");
 });
+
+// ---------------------------------------------------------------------------
+// Batch 11 § (last-privileged-user guard TOCTOU closure) regressions.
+// Both the user-deactivation guard and the role-permissions guard protect the
+// same invariant — at least one active holder of system.permissions.manage —
+// so both must run inside a transaction that takes the SAME advisory lock.
+// Without it, two concurrent requests could both pass their guard check and
+// strip/remove the last holder (check-then-act race).
+// ---------------------------------------------------------------------------
+
+const GUARD_LOCK = "pg_advisory_xact_lock(hashtext('opal_line_last_manage_guard'))";
+
+test("B11 regression: deactivate guards the last active manage holder inside a locked transaction", () => {
+  const deactivateRoute = identitySource.slice(
+    identitySource.indexOf('router.post("/api/users/:id/deactivate"'),
+    identitySource.indexOf('router.get("/api/roles"'),
+  );
+  assert.match(deactivateRoute, /await client\.query\("begin"\)/, "the guard check and the UPDATE must run in one transaction");
+  assert.match(deactivateRoute, new RegExp(GUARD_LOCK.replace(/\(/g, "\\(").replace(/\)/g, "\\)")), "the guard must hold the shared last-manage advisory lock");
+  assert.match(deactivateRoute, /wouldStripLastManageHolder/, "the last-active-holder guard must be enforced inside the transaction");
+  assert.match(deactivateRoute, /await client\.query\("commit"\)/, "the deactivation must commit only after the guarded update");
+  assert.match(deactivateRoute, /finally \{ client\.release\(\);/i, "the transaction client must be released on every path");
+});
+
+test("B11 regression: role-permissions update takes the same advisory lock inside its transaction", () => {
+  const rolePermsRoute = identitySource.slice(
+    identitySource.indexOf('router.put("/api/roles/:id/permissions"'),
+    identitySource.indexOf('router.get("/api/permissions"'),
+  );
+  assert.match(rolePermsRoute, /await client\.query\("begin"\)/, "the permission rewrite must run in a transaction");
+  assert.match(rolePermsRoute, new RegExp(GUARD_LOCK.replace(/\(/g, "\\(").replace(/\)/g, "\\)")), "the guard must hold the shared last-manage advisory lock");
+  assert.match(rolePermsRoute, /wouldStripLastManagePermission/, "the last-role guard must be enforced inside the transaction");
+});
+
+test("B11 regression: both last-privileged guards serialize on the same lock key", () => {
+  const deactivateRoute = identitySource.slice(
+    identitySource.indexOf('router.post("/api/users/:id/deactivate"'),
+    identitySource.indexOf('router.get("/api/roles"'),
+  );
+  const rolePermsRoute = identitySource.slice(
+    identitySource.indexOf('router.put("/api/roles/:id/permissions"'),
+    identitySource.indexOf('router.get("/api/permissions"'),
+  );
+  assert.ok(
+    deactivateRoute.includes("opal_line_last_manage_guard") && rolePermsRoute.includes("opal_line_last_manage_guard"),
+    "deactivation and role-permission edits must contend on the same advisory lock so both guards see consistent holder state",
+  );
+});
