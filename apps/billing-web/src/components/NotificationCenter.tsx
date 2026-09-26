@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Bell } from 'lucide-react';
+import { Bell, Trash2 } from 'lucide-react';
 import { api } from '../lib/api';
 
 export type NotificationCategory = 'critical' | 'warning' | 'info';
@@ -74,15 +74,20 @@ export function useNotifications() {
     await refresh();
   }, [refresh]);
 
-  const clearNotification = useCallback(async (item: NotificationItem) => {
-    await api(`/api/notifications/${encodeURIComponent(item.key)}/clear`, { method: 'POST' });
+  const deleteNotification = useCallback(async (item: NotificationItem) => {
+    await api(`/api/notifications/${encodeURIComponent(item.key)}`, { method: 'DELETE' });
     await refresh();
   }, [refresh]);
 
-  return { items, refresh, markAllRead, markRead, clearNotification, unreadCount };
+  const deleteAll = useCallback(async () => {
+    await api('/api/notifications', { method: 'DELETE' });
+    await refresh();
+  }, [refresh]);
+
+  return { items, refresh, markAllRead, markRead, deleteNotification, deleteAll, unreadCount };
 }
 
-export function NotificationRow({ item, onClick, onClear }: { item: NotificationItem; onClick?: () => void; onClear?: (item: NotificationItem) => void }) {
+export function NotificationRow({ item, onClick, onDelete }: { item: NotificationItem; onClick?: () => void; onDelete?: (item: NotificationItem) => void }) {
   return (
     <div className="group flex w-full items-start gap-3 border-b border-slate-100 px-4 py-3 text-left transition last:border-b-0 hover:bg-slate-50">
       <button type="button" onClick={onClick} aria-label={item.title} className="flex min-w-0 flex-1 items-start gap-3 text-left">
@@ -93,14 +98,15 @@ export function NotificationRow({ item, onClick, onClear }: { item: Notification
           <span className="mt-0.5 block text-[9px] font-semibold uppercase tracking-wider text-slate-400">{relativeTime(item.updatedAt)}</span>
         </span>
       </button>
-      {onClear && (
+      {onDelete && (
         <button
           type="button"
-          onClick={() => onClear(item)}
-          aria-label={`Dismiss ${item.title}`}
-          className="mt-0.5 grid h-5 w-5 shrink-0 place-items-center rounded-full text-slate-300 transition hover:bg-slate-200 hover:text-slate-600"
+          onClick={() => onDelete(item)}
+          aria-label={`Delete ${item.title}`}
+          title="Delete"
+          className="mt-0.5 grid h-5 w-5 shrink-0 place-items-center rounded-full text-slate-300 transition hover:bg-red-50 hover:text-red-600"
         >
-          <span className="text-[13px] leading-none">×</span>
+          <Trash2 size={13} />
         </button>
       )}
     </div>
@@ -114,8 +120,10 @@ function unreadColor(category: NotificationCategory): string {
 }
 
 export default function NotificationCenter({ onNavigate }: { onNavigate: (view: string) => void }) {
-  const { items, refresh, markAllRead, markRead, clearNotification, unreadCount } = useNotifications();
+  const { items, refresh, markAllRead, markRead, deleteNotification, deleteAll, unreadCount } = useNotifications();
   const [open, setOpen] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
   function toggle() {
@@ -129,8 +137,31 @@ export default function NotificationCenter({ onNavigate }: { onNavigate: (view: 
     onNavigate(item.actionPath || 'Notifications');
   }
 
-  function dismiss(item: NotificationItem) {
-    void clearNotification(item).catch(() => undefined);
+  async function remove(item: NotificationItem) {
+    if (busyAction) return;
+    setBusyAction(item.key);
+    setActionError(null);
+    try {
+      await deleteNotification(item);
+    } catch {
+      setActionError('Delete failed — try again.');
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function removeAll() {
+    if (busyAction || items.length === 0) return;
+    if (!window.confirm(`Delete all ${items.length} notification${items.length === 1 ? '' : 's'}? This cannot be undone.`)) return;
+    setBusyAction('all');
+    setActionError(null);
+    try {
+      await deleteAll();
+    } catch {
+      setActionError('Delete all failed — try again.');
+    } finally {
+      setBusyAction(null);
+    }
   }
 
   return (
@@ -147,13 +178,28 @@ export default function NotificationCenter({ onNavigate }: { onNavigate: (view: 
           <div className="absolute right-0 top-11 z-50 w-80 overflow-hidden rounded-xl border border-slate-100 bg-white shadow-xl">
             <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3">
               <p className="text-xs font-bold">Notifications</p>
-              <button onClick={() => { void markAllRead().catch(() => undefined); }} className="text-[10px] font-bold text-[#6f39bd] hover:text-[#5419b5]">Mark all read</button>
+              <div className="flex items-center gap-2">
+                <button onClick={() => { void markAllRead().catch(() => undefined); }} className="text-[10px] font-bold text-[#6f39bd] hover:text-[#5419b5]">Mark all read</button>
+                {items.length > 0 && (
+                  <button onClick={() => { void removeAll(); }} disabled={busyAction !== null} className="text-[10px] font-bold text-red-500 hover:text-red-700 disabled:opacity-50">Delete all</button>
+                )}
+              </div>
             </div>
             <div className="max-h-96 overflow-y-auto">
               {items.length === 0
                 ? <p className="px-4 py-8 text-center text-[11px] text-slate-400">You're all caught up.</p>
-                : items.map((item) => <NotificationRow key={item.key} item={item} onClick={() => openItem(item)} onClear={dismiss} />)}
+                : items.map((item) => (
+                    <NotificationRow
+                      key={item.key}
+                      item={item}
+                      onClick={() => openItem(item)}
+                      onDelete={(target) => { void remove(target); }}
+                    />
+                  ))}
             </div>
+            {actionError && (
+              <p role="alert" className="border-t border-red-100 bg-red-50 px-4 py-1.5 text-[10px] font-semibold text-red-600">{actionError}</p>
+            )}
             <button onClick={() => { setOpen(false); onNavigate('Notifications'); }} className="block w-full border-t border-slate-100 py-2.5 text-center text-[10px] font-bold text-[#6f39bd] transition hover:bg-purple-50">
               View All Notifications →
             </button>

@@ -1,4 +1,4 @@
-import { Router, type Router as RouterType } from 'express';
+import { Router, type Response, type Router as RouterType } from 'express';
 import { z } from 'zod';
 import { pool } from '../db/pool.js';
 import { authenticate, type AuthenticatedRequest } from '../middleware/authorization.js';
@@ -279,32 +279,93 @@ router.post('/api/notifications/read-all', authenticate, async (req: Authenticat
   }
 });
 
-// POST /api/notifications/:key/clear — dismiss the current occurrence of one
-// notification. The occurrence is excluded from the user's list while the
-// underlying condition is unchanged; a genuinely new occurrence (changed
-// signature) resurfaces. Idempotent: clearing the same occurrence overwrites
-// the same signature; clearing a key with no live occurrence is a no-op
-// success. State transitions only — no rows are ever deleted.
+// DELETE and CLEAR share the same stored exclusion state (cleared_signature).
+// Both hide the current occurrence until the underlying condition changes; a
+// genuinely new occurrence (changed message|updatedAt signature) resurfaces.
+// The batch migration rule forbids a new column/migration when the existing
+// state model already represents deletion without ambiguity — no consumer needs
+// to distinguish cleared-from-deleted, so no migration 028 is created. The
+// distinction lives at the API surface: DELETE is the explicit removal verb.
+export async function writeClearedState(userId: string, key: string, signature: string): Promise<void> {
+  if (!pool) return;
+  await pool.query(
+    `insert into notification_states (user_id, notification_key, cleared_signature, cleared_at, updated_at)
+     values ($1, $2, $3, now(), now())
+     on conflict (user_id, notification_key)
+     do update set cleared_signature = excluded.cleared_signature, cleared_at = excluded.cleared_at, updated_at = now()`,
+    [userId, key, signature],
+  );
+}
+
+function validKeyParam(key: unknown, res: Response): key is string {
+  if (typeof key !== 'string' || key.length < 1 || key.length > 100) {
+    res.status(400).json({ success: false, message: 'Invalid notification key' });
+    return false;
+  }
+  return true;
+}
+
+// DELETE /api/notifications/:key — remove the session user's current occurrence.
+router.delete('/api/notifications/:key', authenticate, async (req: AuthenticatedRequest, res, next) => {
+  if (!pool) return res.status(503).json({ success: false, message: 'DATABASE_URL is not configured' });
+  const userId = req.auth?.userId ?? null;
+  if (!userId) return res.status(401).json({ success: false, message: 'Not authenticated' });
+  const { key } = req.params;
+  if (!validKeyParam(key, res)) return;
+  try {
+    const items = await computeNotifications();
+    const target = items.find((item) => item.key === key);
+    if (target) await writeClearedState(userId, target.key, notificationSignature(target));
+    res.json({ success: true, data: { key } });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// DELETE /api/notifications — delete every currently generated notification.
+router.delete('/api/notifications', authenticate, async (req: AuthenticatedRequest, res, next) => {
+  if (!pool) return res.status(503).json({ success: false, message: 'DATABASE_URL is not configured' });
+  const userId = req.auth?.userId ?? null;
+  if (!userId) return res.status(401).json({ success: false, message: 'Not authenticated' });
+  try {
+    const items = await computeNotifications();
+    const client = await pool.connect();
+    try {
+      await client.query('begin');
+      for (const item of items) {
+        await client.query(
+          `insert into notification_states (user_id, notification_key, cleared_signature, cleared_at, updated_at)
+           values ($1, $2, $3, now(), now())
+           on conflict (user_id, notification_key)
+           do update set cleared_signature = excluded.cleared_signature, cleared_at = excluded.cleared_at, updated_at = now()`,
+          [userId, item.key, notificationSignature(item)],
+        );
+      }
+      await client.query('commit');
+    } catch (error) {
+      await client.query('rollback');
+      throw error;
+    } finally {
+      client.release();
+    }
+    res.json({ success: true });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// POST /api/notifications/:key/clear — dismiss the current occurrence. Kept for
+// backward compatibility; DELETE /:key persists the identical exclusion state.
 router.post('/api/notifications/:key/clear', authenticate, async (req: AuthenticatedRequest, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: 'DATABASE_URL is not configured' });
   const userId = req.auth?.userId ?? null;
   if (!userId) return res.status(401).json({ success: false, message: 'Not authenticated' });
   const { key } = req.params;
-  if (typeof key !== 'string' || key.length < 1 || key.length > 100) {
-    return res.status(400).json({ success: false, message: 'Invalid notification key' });
-  }
+  if (!validKeyParam(key, res)) return;
   try {
     const items = await computeNotifications();
     const target = items.find((item) => item.key === key);
-    if (target) {
-      await pool.query(
-        `insert into notification_states (user_id, notification_key, cleared_signature, cleared_at, updated_at)
-         values ($1, $2, $3, now(), now())
-         on conflict (user_id, notification_key)
-         do update set cleared_signature = excluded.cleared_signature, cleared_at = excluded.cleared_at, updated_at = now()`,
-        [userId, target.key, notificationSignature(target)],
-      );
-    }
+    if (target) await writeClearedState(userId, target.key, notificationSignature(target));
     res.json({ success: true, data: { key } });
   } catch (error) {
     next(error);

@@ -99,6 +99,50 @@ test('applyNotificationStates — cleared state never leaks across keys or users
   assert.equal(unreadCount, 1);
 });
 
+// ---- delete semantics ----
+
+test('applyNotificationStates — a deleted occurrence stays deleted even when read is also requested', () => {
+  // Regression: DELETE followed by READ must not silently resurface the
+  // occurrence. Both signatures can match the current occurrence; the cleared
+  // (exclusion) signature dominates filtering regardless of the read signature.
+  const lowStock = item('low-stock');
+  const sig = notificationSignature(lowStock);
+  const { notifications, unreadCount } = applyNotificationStates(
+    [lowStock],
+    [state('low-stock', sig, sig)],
+  );
+  assert.equal(notifications.length, 0);
+  assert.equal(unreadCount, 0);
+});
+
+test('applyNotificationStates — a genuinely new occurrence resurfaces after deletion', () => {
+  const deletedOccurrence = item('low-stock', { message: 'Ring at 2 pcs', updatedAt: '2026-01-01T00:00:00.000Z' });
+  const newOccurrence = item('low-stock', { message: 'Ring at 1 pcs', updatedAt: '2026-01-01T00:00:00.001Z' });
+  const { notifications, unreadCount } = applyNotificationStates(
+    [newOccurrence],
+    [state('low-stock', null, notificationSignature(deletedOccurrence))],
+  );
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0]?.read, false);
+  assert.equal(unreadCount, 1);
+});
+
+test('applyNotificationStates — delete-all only excludes keys already present in the live set', () => {
+  // Delete-all snapshots the live set per user; a notification that never
+  // existed for this user (key absent from the live aggregation) cannot be
+  // excluded by it, and a different key still surfaces.
+  const lowStock = item('low-stock');
+  const paymentDue = item('payment-due', { category: 'critical' });
+  const { notifications } = applyNotificationStates(
+    [lowStock, paymentDue],
+    [state('low-stock', null, notificationSignature(lowStock))],
+  );
+  assert.deepEqual(
+    notifications.map((n) => n.key),
+    ['payment-due'],
+  );
+});
+
 // ---- source-level regression guards ----
 
 const notificationsSource = readFileSync(join(import.meta.dirname, 'notifications.ts'), 'utf-8');
@@ -154,4 +198,45 @@ test('read / read-all / clear endpoints — registered, authenticated, server-co
   // State writes require a real authenticated user (dev-mode anonymous access
   // must not create orphaned FK-violating rows).
   assert.match(notificationsSource, /if \(!userId\) return res\.status\(401\)/);
+});
+
+test('DELETE endpoints — registered, authenticated, session-user scoped, idempotent exclusion writes', () => {
+  assert.match(notificationsSource, /router\.delete\('\/api\/notifications\/:key'/);
+  assert.match(notificationsSource, /router\.delete\('\/api\/notifications'/);
+  // Both delete handlers must require an authenticated session user.
+  assert.match(notificationsSource, /if \(!userId\) return res\.status\(401\)/);
+  // Deletion is a state transition: the current occurrence is excluded via
+  // cleared_signature, never a physical row deletion (DELETE verb on the HTTP
+  // surface must not translate into SQL DELETE on notification_states).
+  assert.doesNotMatch(notificationsSource, /delete\s+from/i);
+  // The session user's identity must drive the write — never a client payload.
+  assert.doesNotMatch(notificationsSource, /req\.body\.userId|req\.params\.userId|req\.query\.userId/);
+});
+
+test('DELETE endpoints — malformed keys are rejected before any state write', () => {
+  const deleteByKey = notificationsSource.split("router.delete('/api/notifications/:key'")[1] ?? '';
+  assert.ok(deleteByKey.length > 0);
+  assert.match(deleteByKey, /validKeyParam/);
+  assert.match(notificationsSource, /key\.length < 1 \|\| key\.length > 100/);
+});
+
+test('DELETE /api/notifications — delete-all writes every live item inside a transaction', () => {
+  const deleteAll = notificationsSource.split("router.delete('/api/notifications'")[1] ?? '';
+  assert.ok(deleteAll.length > 0);
+  assert.match(deleteAll, /client\.query\('begin'\)/);
+  assert.match(deleteAll, /for \(const item of items\)/);
+  assert.match(deleteAll, /cleared_signature = excluded\.cleared_signature/);
+  assert.match(deleteAll, /client\.query\('commit'\)/);
+  // Bounded to the live set — never a full-table scan or unbounded bulk delete.
+  assert.match(deleteAll, /const items = await computeNotifications\(\)/);
+});
+
+test('delete lifecycle — reuses migration-027 exclusion state; no new column, no migration 028', () => {
+  // The batch migration rule forbids schema change when the existing state
+  // model represents deletion without ambiguity. Delete and clear both write
+  // cleared_signature, so migration 027 suffices unchanged.
+  assert.match(notificationsSource, /writeClearedState/);
+  assert.match(notificationsSource, /cleared_signature/);
+  assert.doesNotMatch(migrationSource, /deleted_signature|is_deleted/);
+  assert.doesNotMatch(notificationsSource, /deleted_signature|is_deleted/);
 });

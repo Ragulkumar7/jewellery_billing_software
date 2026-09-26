@@ -52,11 +52,21 @@ describe('useNotifications — server-side read/clear state', () => {
     unmount();
   });
 
-  it('clearNotification POSTs the per-key clear endpoint then refetches', async () => {
+  it('deleteNotification DELETEs the per-key endpoint then refetches', async () => {
     const { result, unmount } = renderHook(() => useNotifications());
     await waitFor(() => expect(result.current.items.length).toBe(2));
-    await result.current.clearNotification(paymentDue);
-    expect(apiMock).toHaveBeenCalledWith('/api/notifications/payment-due/clear', { method: 'POST' });
+    await result.current.deleteNotification(paymentDue);
+    expect(apiMock).toHaveBeenCalledWith('/api/notifications/payment-due', { method: 'DELETE' });
+    expect(apiMock).toHaveBeenCalledWith('/api/notifications');
+    unmount();
+  });
+
+  it('deleteAll DELETEs the notifications collection then refetches', async () => {
+    const { result, unmount } = renderHook(() => useNotifications());
+    await waitFor(() => expect(result.current.items.length).toBe(2));
+    await result.current.deleteAll();
+    expect(apiMock).toHaveBeenCalledWith('/api/notifications', { method: 'DELETE' });
+    expect(apiMock).toHaveBeenCalledWith('/api/notifications');
     unmount();
   });
 
@@ -68,13 +78,13 @@ describe('useNotifications — server-side read/clear state', () => {
     unmount();
   });
 
-  it('does not mutate the list when the server rejects a mutation (no optimistic stale reinsert)', async () => {
+  it('does not mutate the list when a delete is rejected by the server', async () => {
     apiMock.mockResolvedValueOnce({ notifications: [lowStock, paymentDue], unreadCount: 2, generatedAt: '2026-01-01T00:00:00.000Z' });
     apiMock.mockRejectedValueOnce(new Error('boom'));
     const { result, unmount } = renderHook(() => useNotifications());
     await waitFor(() => expect(result.current.items.length).toBe(2));
-    await expect(result.current.markRead(lowStock)).rejects.toThrow('boom');
-    expect(apiMock).toHaveBeenLastCalledWith('/api/notifications/read', { method: 'POST', body: JSON.stringify({ key: 'low-stock' }) });
+    await expect(result.current.deleteNotification(lowStock)).rejects.toThrow('boom');
+    expect(apiMock).toHaveBeenLastCalledWith('/api/notifications/low-stock', { method: 'DELETE' });
     unmount();
   });
 });
