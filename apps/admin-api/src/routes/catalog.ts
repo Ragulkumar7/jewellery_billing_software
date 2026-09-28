@@ -7,6 +7,9 @@ import { authenticate, requireScope, scopeFilter, type AuthenticatedRequest } fr
 import { HttpError } from "../middleware/http-error.js";
 import { mediaUploadLimiter } from "../middleware/rate-limit.js";
 import { listStockMovements } from "../services/stock-movements.js";
+import { nextBarcode } from "../services/barcode-generate.js";
+import { normalizeBarcodeInput, parseBarcodeInput, resolveBarcodeForWrite } from "../services/barcode.js";
+import { escapeCsv } from "./customers.js";
 import { patchEntries } from "../utils/patch-entries.js";
 import { createShopifyClient, uploadProductImage } from "@repo/shopify";
 import { env } from "@repo/config/env";
@@ -61,7 +64,7 @@ export async function productHandleExists(
 }
 
 export const productSchema = z.object({
-  name: z.string().trim().min(1), sku: z.string().trim().min(1), barcode: z.string().trim().nullable().optional(),
+  name: z.string().trim().min(1), sku: z.string().trim().min(1), barcode: z.string().nullable().optional(),
   category: z.string().trim().min(1).default("Silver"), collection: z.string().trim().nullable().optional(),
   purity: z.string().trim().min(1).default("92.5").refine((v) => v === "92.5", { message: "Purity must be 92.5 (Sterling Silver)" }), gross_weight: z.number().nonnegative().default(0),
   net_weight: z.number().nonnegative().default(0), stone_weight: z.number().nonnegative().default(0),
@@ -123,35 +126,57 @@ catalogRouter.post("/api/products", authenticate, requireScope("inventory.produc
   const parsed = productSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid product payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
+  const p = parsed.data;
+  const barcodeDecision = resolveBarcodeForWrite(p.barcode);
+  if (barcodeDecision.action === "invalid") {
+    return res.status(400).json({ success: false, message: barcodeDecision.message });
+  }
+  const client = await pool.connect();
   try {
-    const p = parsed.data;
     const tags = normalizeTags(p.tags);
     let handle: string | null = null;
     if (p.handle) {
-      if (await productHandleExists(pool, p.handle)) {
+      if (await productHandleExists(client, p.handle)) {
+        await client.query("rollback").catch(() => undefined);
+        client.release();
         return res.status(400).json({ success: false, message: `Handle already exists: ${p.handle}` });
       }
       handle = p.handle;
     } else {
-      const { rows } = await pool.query("select handle from products where handle is not null");
+      const { rows } = await client.query("select handle from products where handle is not null");
       const existing = new Set((rows as { handle: string }[]).map((r) => r.handle));
       let candidate = slugifyHandle(p.name);
       for (let i = 2; existing.has(candidate); i++) candidate = `${slugifyHandle(p.name)}-${i}`;
       handle = candidate;
     }
-    const { rows } = await pool.query(
+    await client.query("begin");
+    // A newly created product is a new sellable SKU, so it always ends up with a
+    // scannable barcode: the caller's value when supplied and valid, otherwise
+    // one allocated from the database sequence. nextval must run in this same
+    // transaction as the insert so the value is bound to the row it lands on.
+    const barcode = barcodeDecision.action === "assign" ? barcodeDecision.value : await nextBarcode(client);
+    const { rows } = await client.query(
       `insert into products (name, sku, barcode, category, collection, purity, gross_weight, net_weight, stone_weight, making_charge, stone_charge, other_charge, hallmark, gst_rate, stock_qty, min_stock_qty, status, description, compare_at_price, vendor, product_type, handle, tags, seo_title, seo_description, stock_updated_at)
        values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,now()) returning *`,
-      [p.name, p.sku, p.barcode || null, p.category, p.collection || null, p.purity, p.gross_weight, p.net_weight, p.stone_weight, p.making_charge, p.stone_charge, p.other_charge, p.hallmark || null, p.gst_rate, p.stock_qty, p.min_stock_qty, p.status, p.description, p.compare_at_price ?? null, p.vendor ?? null, p.product_type ?? null, handle, tags, p.seo_title ?? null, p.seo_description ?? null],
+      [p.name, p.sku, barcode, p.category, p.collection || null, p.purity, p.gross_weight, p.net_weight, p.stone_weight, p.making_charge, p.stone_charge, p.other_charge, p.hallmark || null, p.gst_rate, p.stock_qty, p.min_stock_qty, p.status, p.description, p.compare_at_price ?? null, p.vendor ?? null, p.product_type ?? null, handle, tags, p.seo_title ?? null, p.seo_description ?? null],
     );
-    await pool.query(
+    await client.query(
       "insert into activity_logs (user_id, module, action, record_type, record_id, new_value, remarks) values ($1, 'Inventory', 'Created Product', 'Products', $2, $3, $4)",
-      [req.auth?.userId ?? null, rows[0].id, JSON.stringify({ name: p.name, sku: p.sku, purity: p.purity, gstRate: p.gst_rate }), `Product ${p.name} (${p.sku}) created`],
+      [req.auth?.userId ?? null, rows[0].id, JSON.stringify({ name: p.name, sku: p.sku, barcode, purity: p.purity, gstRate: p.gst_rate }), `Product ${p.name} (${p.sku}) created with barcode ${barcode}`],
     );
+    await client.query("commit");
+    client.release();
     res.status(201).json({ success: true, data: rows[0] });
   } catch (error) {
+    await client.query("rollback").catch(() => undefined);
+    client.release();
     if (error && typeof error === "object" && "code" in error && (error as { code?: string }).code === "23505") {
-      return res.status(400).json({ success: false, message: "Handle already exists: a product with that handle already exists" });
+      // A unique violation here is a duplicate SKU, barcode or handle. These are
+      // conflicting input values, not malformed ones, so they are 409s — and the
+      // message must name the real conflict rather than always blaming the handle.
+      const constraint = (error as { constraint?: string }).constraint ?? "";
+      const field = constraint.includes("barcode") ? "barcode" : constraint.includes("sku") ? "SKU" : "handle";
+      return res.status(409).json({ success: false, message: `A product with this ${field} already exists` });
     }
     next(error);
   }
@@ -161,6 +186,17 @@ catalogRouter.put("/api/products/:id", authenticate, requireScope("inventory.pro
   const parsed = productSchema.partial().safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid product payload", issues: parsed.error.issues });
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
+  // A barcode identifies a physical item that may already have printed labels in
+  // the field. Rejecting the change here — rather than quietly ignoring it or
+  // applying it — is deliberate: silent acceptance would leave printed labels
+  // and the database disagreeing, and a silent drop would look like a success
+  // that never happened. Replacement is the audited PUT /api/products/:id/barcode.
+  if (Object.prototype.hasOwnProperty.call(req.body ?? {}, "barcode")) {
+    return res.status(400).json({
+      success: false,
+      message: "Barcode cannot be changed through this endpoint. Use PUT /api/products/:id/barcode to replace it.",
+    });
+  }
   if (parsed.data.tags !== undefined) parsed.data.tags = normalizeTags(parsed.data.tags);
   const entries = patchEntries(req.body, parsed.data).filter(([key]) => key !== "stock_updated_at");
   if (!entries.length) return res.status(400).json({ success: false, message: "No product fields supplied" });
@@ -177,6 +213,103 @@ catalogRouter.put("/api/products/:id", authenticate, requireScope("inventory.pro
       [req.auth?.userId ?? null, rows[0].id, JSON.stringify(Object.fromEntries(entries)), `Product ${rows[0].name} (${rows[0].sku}) updated`],
     );
     res.json({ success: true, data: rows[0] });
+  } catch (error) { next(error); }
+});
+
+const barcodeReplacementSchema = z.object({ barcode: z.string() });
+
+// Registered ahead of `/api/products/:id/collections` so the literal `barcode`
+// segment can never be swallowed by that uuid-parameterised route.
+catalogRouter.get("/api/products/barcode/:barcode", authenticate, requireScope("inventory.product.view"), async (req, res, next) => {
+  if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
+  // A scanner sends whatever the label says, so normalize before validating to
+  // let a lowercase or whitespace-padded scan still resolve the same product.
+  const parsed = parseBarcodeInput(normalizeBarcodeInput(String(req.params.barcode)));
+  if (!parsed.ok) return res.status(400).json({ success: false, message: parsed.message });
+  try {
+    // Exact match only. `products_barcode_key` is a unique btree, so this is an
+    // index seek rather than a scan, and a partial or case-insensitive match is
+    // never an option: two different barcodes must not resolve to one product.
+    const { rows } = await pool.query(
+      `select p.*,
+         (p.stock_qty - p.reserved_qty)::int as available_qty,
+         p.gross_weight::float8 as gross_weight,
+         p.net_weight::float8 as net_weight,
+         p.stone_weight::float8 as stone_weight,
+         p.making_charge::float8 as making_charge,
+         p.stone_charge::float8 as stone_charge,
+         p.other_charge::float8 as other_charge,
+         p.gst_rate::float8 as gst_rate,
+         p.compare_at_price::float8 as compare_at_price
+       from products p
+       where p.barcode = $1`,
+      [parsed.value],
+    );
+    if (!rows[0]) return res.status(404).json({ success: false, message: `No product found for barcode ${parsed.value}` });
+    res.json({ success: true, data: rows[0] });
+  } catch (error) { next(error); }
+});
+
+catalogRouter.put("/api/products/:id/barcode", authenticate, requireScope("inventory.product.edit"), async (req: AuthenticatedRequest, res, next) => {
+  const payload = barcodeReplacementSchema.safeParse(req.body);
+  if (!payload.success) return res.status(400).json({ success: false, message: "Invalid barcode payload", issues: payload.error.issues });
+  if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
+  const parsed = parseBarcodeInput(normalizeBarcodeInput(payload.data.barcode));
+  if (!parsed.ok) return res.status(400).json({ success: false, message: parsed.message });
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    const id = String(req.params.id);
+    // Row-locked for the transaction so a concurrent replacement on the same
+    // product cannot interleave with this one's audit entry.
+    const current = await client.query("select id, sku, name, barcode from products where id = $1 for update", [id]);
+    if (!current.rows[0]) {
+      await client.query("rollback").catch(() => undefined);
+      client.release();
+      return res.status(404).json({ success: false, message: "Product not found" });
+    }
+    const previous = current.rows[0].barcode as string | null;
+    if (previous === parsed.value) {
+      await client.query("rollback").catch(() => undefined);
+      client.release();
+      return res.json({ success: true, data: { id, barcode: parsed.value, changed: false } });
+    }
+    const { rows } = await client.query("update products set barcode = $1 where id = $2 returning id, sku, name, barcode", [parsed.value, id]);
+    await client.query(
+      "insert into activity_logs (user_id, module, action, record_type, record_id, previous_value, new_value, remarks) values ($1, 'Inventory', 'Replaced Barcode', 'Products', $2, $3, $4, $5)",
+      [req.auth?.userId ?? null, id, JSON.stringify({ barcode: previous }), JSON.stringify({ barcode: parsed.value }), `Barcode for ${current.rows[0].sku} replaced: ${previous ?? "(none)"} -> ${parsed.value}`],
+    );
+    await client.query("commit");
+    client.release();
+    res.json({ success: true, data: { ...rows[0], changed: true } });
+  } catch (error) {
+    await client.query("rollback").catch(() => undefined);
+    client.release();
+    if (error && typeof error === "object" && "code" in error && (error as { code?: string }).code === "23505") {
+      return res.status(409).json({ success: false, message: "A product with this barcode already exists" });
+    }
+    next(error);
+  }
+});
+
+catalogRouter.get("/api/products/export", authenticate, requireScope("inventory.product.view"), async (_req, res, next) => {
+  if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
+  try {
+    const { rows } = await pool.query(
+      `select sku, barcode, name, category, purity, gross_weight, net_weight, stone_weight,
+         making_charge, stone_charge, other_charge, gst_rate, stock_qty, reserved_qty, status
+       from products
+       order by sku`,
+    );
+    // Every cell goes through escapeCsv: product names are free text and would
+    // otherwise let a leading =, +, - or @ execute as a formula in Excel/Sheets.
+    const header = ["SKU", "Barcode", "Name", "Category", "Purity", "Gross Weight", "Net Weight", "Stone Weight", "Making Charge", "Stone Charge", "Other Charge", "GST Rate", "Stock Qty", "Reserved Qty", "Status"];
+    const body = rows.map((row: Record<string, unknown>) =>
+      header.map((_, index) => escapeCsv(Object.values(row)[index])).join(","),
+    );
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", 'attachment; filename="products.csv"');
+    res.send([header.join(","), ...body].join("\n"));
   } catch (error) { next(error); }
 });
 

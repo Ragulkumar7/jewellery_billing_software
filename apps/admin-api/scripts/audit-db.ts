@@ -366,6 +366,70 @@ async function schemaMigrationSanity(): Promise<CheckResult> {
   };
 }
 
+async function barcodeUniqueness(): Promise<CheckResult> {
+  const { rows } = await pool.query(
+    "select barcode, count(*)::int as n from products where barcode is not null group by barcode having count(*) > 1",
+  );
+  return {
+    name: "barcode-uniqueness",
+    pass: rows.length === 0,
+    detail: rows.length
+      ? rows.map((r) => `${r.barcode} x${r.n}`).join(", ")
+      : "every non-null barcode is unique",
+  };
+}
+
+async function barcodeFormat(): Promise<CheckResult> {
+  const { rows } = await pool.query(
+    "select sku, barcode from products where barcode is not null and not (barcode = btrim(barcode) and char_length(barcode) between 1 and 32 and barcode ~ '^[A-Z0-9]+$')",
+  );
+  return {
+    name: "barcode-format",
+    pass: rows.length === 0,
+    detail: rows.length
+      ? rows.map((r) => `${r.sku}=${JSON.stringify(r.barcode)}`).join(", ")
+      : "every non-null barcode matches the format invariant",
+  };
+}
+
+async function barcodeNoEmptyString(): Promise<CheckResult> {
+  const { rows } = await pool.query("select count(*)::int as n from products where barcode is not null and btrim(barcode) = ''");
+  return {
+    name: "barcode-no-empty-string",
+    pass: rows[0].n === 0,
+    detail: rows[0].n === 0
+      ? "no empty-string barcodes; an empty string is neither scannable nor a real 'not allocated yet'"
+      : `${rows[0].n} empty-string barcode(s) remain`,
+  };
+}
+
+async function barcodeGeneratedNamespace(): Promise<CheckResult> {
+  // Two distinct failure modes for the server-issued OPL namespace:
+  //   1. a value in the namespace that is not the exact issued shape, which
+  //      means something wrote it directly rather than through the API; and
+  //   2. the sequence sitting behind a value already in use, which would let a
+  //      future allocation reissue a barcode that is already on a printed label.
+  const { rows: malformed } = await pool.query(
+    "select sku, barcode from products where barcode ~ '^OPL' and barcode !~ '^OPL[0-9]{9}$'",
+  );
+  const { rows: sequenceRow } = await pool.query("select last_value from product_barcode_seq");
+  const { rows: highestRow } = await pool.query(
+    "select coalesce(max(nullif(regexp_replace(barcode, '^OPL0*', ''), '')::bigint), 0) as n from products where barcode ~ '^OPL[0-9]{9}$'",
+  );
+  const lastValue = BigInt(sequenceRow[0].last_value as string);
+  const maxUsed = BigInt(highestRow[0].n as string);
+  const behind = lastValue < maxUsed;
+  return {
+    name: "barcode-generated-namespace",
+    pass: malformed.length === 0 && !behind,
+    detail: malformed.length
+      ? `malformed OPL barcodes: ${malformed.map((r) => `${r.sku}=${r.barcode}`).join(", ")}`
+      : behind
+        ? `sequence last_value ${lastValue} is behind the highest allocated barcode ${maxUsed}; it could reissue a live barcode`
+        : `OPL barcodes well-formed; sequence at ${lastValue} is at or ahead of the highest allocated (${maxUsed})`,
+  };
+}
+
 async function main() {
   try {
     results.push(await invoiceIdentity());
@@ -384,6 +448,10 @@ async function main() {
     results.push(await razorpayNoStaleCreated());
     results.push(await syncLogUnsupersededFailures());
     results.push(await schemaMigrationSanity());
+    results.push(await barcodeUniqueness());
+    results.push(await barcodeFormat());
+    results.push(await barcodeNoEmptyString());
+    results.push(await barcodeGeneratedNamespace());
   } finally {
     await pool.end();
   }

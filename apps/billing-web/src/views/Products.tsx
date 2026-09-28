@@ -12,6 +12,7 @@ import { calculateUnitPrice } from '@/lib/pricing';
 import { Badge, EmptyState, Panel, statusColor } from '@/components/ui';
 import { ProductMediaManager, ProductThumb } from '@/components/product-media';
 import { ProductSeoCard } from '@/components/product-seo';
+import { ProductLabel } from '@/components/product-label';
 
 export default function Products() {
   const { currentRate } = useSilverRate();
@@ -356,8 +357,13 @@ function ProductForm({ product, onClose, onSaved }: { product: Product | null; o
     if (!form.name || !form.sku) { setErr('Name and SKU are required'); return; }
     if (form.handle && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(form.handle)) { setErr('Handle must be URL-safe (lowercase letters, digits and hyphens)'); return; }
     setSaving(true);
+    // `barcode` is deliberately excluded from the generic product write: the
+    // API rejects it there and only accepts a change through the audited
+    // PUT /api/products/:id/barcode endpoint, so a label swap is always
+    // attributable to a user rather than an incidental form submit.
+    const { barcode, ...rest } = form;
     const payload: any = {
-      ...form,
+      ...rest,
       vendor: form.vendor || null,
       product_type: form.product_type || null,
       handle: form.handle || null,
@@ -370,8 +376,11 @@ function ProductForm({ product, onClose, onSaved }: { product: Product | null; o
     try {
       if (product) {
         await api(`/api/products/${product.id}`, { method: 'PUT', body: JSON.stringify(payload) });
+        if (barcode.trim() !== (product.barcode || '')) {
+          await api(`/api/products/${product.id}/barcode`, { method: 'PUT', body: JSON.stringify({ barcode }) });
+        }
       } else {
-        const created = await api<Product>('/api/products', { method: 'POST', body: JSON.stringify(payload) });
+        const created = await api<Product>('/api/products', { method: 'POST', body: JSON.stringify({ ...payload, barcode }) });
         savedId = created.id;
       }
       if (savedId) {
@@ -397,7 +406,18 @@ function ProductForm({ product, onClose, onSaved }: { product: Product | null; o
         <div className="mb-4 flex items-center justify-between"><p className="text-sm font-bold">{product ? 'Edit Product' : 'Add New Product'}</p><button onClick={onClose}><X size={16} /></button></div>
         <div className="space-y-3">
           <div className="grid grid-cols-2 gap-3">{field('name', 'Product Name *')}{field('sku', 'SKU *')}</div>
-          <div className="grid grid-cols-3 gap-3">{field('barcode', 'Barcode')}{field('category', 'Category')}{field('collection', 'Collection')}</div>
+          <div className="grid grid-cols-3 gap-3">{field('category', 'Category')}{field('collection', 'Collection')}
+            <div><label className="text-[9px] font-bold uppercase text-slate-400">Barcode</label>
+              <input value={form.barcode} onChange={(e) => setForm({ ...form, barcode: e.target.value })} placeholder="Leave blank to auto-assign" className="mt-1 h-9 w-full rounded-md border border-slate-200 px-3 text-[11px] outline-none focus:border-[#6f39bd]" />
+              <p className="mt-1 text-[9px] text-slate-400">Codes starting with OPL are reserved for the system. Replacing a barcode is recorded in the audit log.</p>
+            </div>
+          </div>
+          {form.barcode.trim() ? (
+            <div className="rounded-lg border border-slate-100 p-3">
+              <p className="mb-2 text-[9px] font-bold uppercase text-slate-400">Label preview</p>
+              <ProductLabel product={{ name: form.name, sku: form.sku, purity: form.purity, net_weight: form.net_weight, barcode: form.barcode.trim() }} />
+            </div>
+          ) : null}
           <div className="grid grid-cols-3 gap-3">
             <div><label className="text-[9px] font-bold uppercase text-slate-400">Purity</label>
               <div className="mt-1 flex h-9 items-center rounded-md border border-slate-200 bg-slate-50 px-3 text-[11px] text-slate-700">92.5 (Sterling Silver)</div></div>

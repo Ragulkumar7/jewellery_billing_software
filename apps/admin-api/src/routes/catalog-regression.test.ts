@@ -33,11 +33,14 @@ test('S1 guard: product-collection membership routes are protected', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Handle handling — conflict returns 400 with a clear message; create
-// auto-generates a slug when the caller did not supply one.
+// Unique-value handling — a conflict returns 409 naming the field that actually
+// collided; create auto-generates a slug when the caller did not supply one.
 // ---------------------------------------------------------------------------
-test('S1 guard: a conflicting handle must return a clear 400, never a silent rewrite', () => {
-  assert.match(catalogSource, /"Handle already exists: /);
+test('S1 guard: a conflicting handle must return a clear 409, never a silent rewrite', () => {
+  assert.match(catalogSource, /res\.status\(409\)\.json\(\{ success: false, message: `A product with this \$\{field\} already exists` \}\)/);
+  // The reported field is derived from the violated constraint, so a duplicate
+  // barcode or SKU is never misreported to the user as a duplicate handle.
+  assert.match(catalogSource, /constraint\.includes\("barcode"\) \? "barcode" : constraint\.includes\("sku"\) \? "SKU" : "handle"/);
   // Auto-slug with a numeric suffix when the name-based candidate collides.
   assert.match(catalogSource, /for \(let i = 2; existing\.has\(candidate\); i\+\+\) candidate = `\$\{slugifyHandle\(p\.name\)\}-\$\{i\}`/);
 });

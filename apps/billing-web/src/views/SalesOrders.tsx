@@ -8,6 +8,7 @@ import { inr } from '@/lib/currency';
 import { type Product } from '@/lib/types';
 import { importShopifyCustomer, searchCustomers, type CustomerSelection } from '@/lib/customer-search';
 import { Badge, EmptyState, statusColor } from '@/components/ui';
+import { BarcodeScanner } from '@/components/barcode-scanner';
 import { api } from '@/lib/api';
 import { useSilverRate } from '@/lib/silver-rate-context';
 
@@ -214,7 +215,10 @@ function CreateOrder({ permissions, onBack, onView }: { permissions: Permissions
       <div className="grid gap-3 xl:grid-cols-[1fr_380px]">
         <div className="space-y-3">
           <div className="rounded-xl border border-slate-100 bg-white p-3 shadow-sm">
-            <div className="flex h-9 items-center gap-2 rounded-md bg-slate-50 px-3 text-slate-400"><Search size={15}/><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search products by SKU, barcode, name, category..." className="w-full bg-transparent text-xs outline-none" /></div>
+            <div className="flex flex-wrap items-center gap-2">
+              <BarcodeScanner onFound={addToCart} />
+              <div className="flex h-9 min-w-[12rem] flex-1 items-center gap-2 rounded-md bg-slate-50 px-3 text-slate-400"><Search size={15}/><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search products by SKU, barcode, name, category..." className="w-full bg-transparent text-xs outline-none" /></div>
+            </div>
             <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
               {filteredProducts.map((p) => (
                 <button key={p.id} onClick={() => addToCart(p)} className="rounded-lg border border-slate-100 p-2.5 text-left hover:border-[#cab4f3]">

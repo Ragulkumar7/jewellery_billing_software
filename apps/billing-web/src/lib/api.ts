@@ -10,6 +10,17 @@ export type ApiUser = {
   permissions: string[];
 };
 
+// Carries the HTTP status so callers can branch on "no such record" (404)
+// instead of pattern-matching the human-readable message.
+export class ApiError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
 export function getToken() { return localStorage.getItem(TOKEN_KEY); }
 export function clearToken() { localStorage.removeItem(TOKEN_KEY); }
 
@@ -20,7 +31,7 @@ export async function api<T>(path: string, options?: RequestInit): Promise<T> {
     headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...options?.headers },
   });
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.message || 'Request failed');
+  if (!response.ok) throw new ApiError(response.status, body.message || 'Request failed');
   return body.data as T;
 }
 
