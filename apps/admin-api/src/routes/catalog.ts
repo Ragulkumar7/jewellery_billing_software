@@ -292,6 +292,50 @@ catalogRouter.put("/api/products/:id/barcode", authenticate, requireScope("inven
   }
 });
 
+// Per-product generation. Replacement cannot cover this: `parseBarcodeInput`
+// deliberately refuses the system `OPL` namespace, so the audited PUT above only
+// accepts caller-supplied codes. This reuses the create path's allocator under
+// the same row lock and audit trail, so the label UI can fill exactly one gap
+// and a generated code is still attributable to a user.
+catalogRouter.post("/api/products/:id/barcode/generate", authenticate, requireScope("inventory.product.edit"), async (req: AuthenticatedRequest, res, next) => {
+  if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    const id = String(req.params.id);
+    const current = await client.query("select id, sku, name, barcode from products where id = $1 for update", [id]);
+    if (!current.rows[0]) {
+      await client.query("rollback").catch(() => undefined);
+      client.release();
+      return res.status(404).json({ success: false, message: "Product not found" });
+    }
+    const previous = current.rows[0].barcode as string | null;
+    // Never overwrite a code that may already be on printed stock. Clearing
+    // one is a deliberate, audited replacement through the PUT route.
+    if (previous !== null) {
+      await client.query("rollback").catch(() => undefined);
+      client.release();
+      return res.status(409).json({ success: false, message: `This product already has barcode ${previous}. Replace it through the barcode replacement endpoint if the code is wrong.` });
+    }
+    const barcode = await nextBarcode(client);
+    const { rows } = await client.query("update products set barcode = $1 where id = $2 returning id, sku, name, barcode", [barcode, id]);
+    await client.query(
+      "insert into activity_logs (user_id, module, action, record_type, record_id, previous_value, new_value, remarks) values ($1, 'Inventory', 'Generated Barcode', 'Products', $2, $3, $4, $5)",
+      [req.auth?.userId ?? null, id, JSON.stringify({ barcode: null }), JSON.stringify({ barcode }), `Barcode generated for ${current.rows[0].sku}: ${barcode}`],
+    );
+    await client.query("commit");
+    client.release();
+    res.json({ success: true, data: { ...rows[0], changed: true } });
+  } catch (error) {
+    await client.query("rollback").catch(() => undefined);
+    client.release();
+    if (error && typeof error === "object" && "code" in error && (error as { code?: string }).code === "23505") {
+      return res.status(409).json({ success: false, message: "A product with this barcode already exists" });
+    }
+    next(error);
+  }
+});
+
 catalogRouter.get("/api/products/export", authenticate, requireScope("inventory.product.view"), async (_req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {

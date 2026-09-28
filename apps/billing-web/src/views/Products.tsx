@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   Search, Plus, Gem, X, Eye, Pencil, Download, RefreshCw, Power, Tag, Scale,
-  Boxes, TrendingUp, AlertTriangle, Package, ShoppingCart, Trash2,
+  Boxes, TrendingUp, AlertTriangle, Package, ShoppingCart, Trash2, Printer,
 } from 'lucide-react';
 import { inr } from '@/lib/currency';
 import { round2 } from '@/lib/math';
@@ -13,6 +13,7 @@ import { Badge, EmptyState, Panel, statusColor } from '@/components/ui';
 import { ProductMediaManager, ProductThumb } from '@/components/product-media';
 import { ProductSeoCard } from '@/components/product-seo';
 import { ProductLabel } from '@/components/product-label';
+import { useBarcodePrint } from '@/components/barcode-print-sheet';
 
 export default function Products() {
   const { currentRate } = useSilverRate();
@@ -28,6 +29,7 @@ export default function Products() {
   const [deleteTarget, setDeleteTarget] = useState<{ mode: 'single'; product: Product } | { mode: 'all' } | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const { print, sheet } = useBarcodePrint();
 
   useEffect(() => { load(); }, []);
   async function load() {
@@ -71,13 +73,14 @@ export default function Products() {
     });
   }, [products, search, catFilter, stockFilter, statusFilter, syncFilter]);
 
-  if (selected) return <ProductDetail product={selected} onBack={() => setSelected(null)} onEdit={() => { setEditProduct(selected); setSelected(null); }} />;
+  if (selected) return <ProductDetail product={selected} onBack={() => { setSelected(null); load(); }} onEdit={() => { setEditProduct(selected); setSelected(null); }} />;
   if (editProduct) return <ProductForm product={editProduct} onClose={() => setEditProduct(null)} onSaved={() => { setEditProduct(null); load(); }} />;
 
   const totalStock = products.reduce((s, p) => s + p.stock_qty, 0);
   const lowStock = products.filter((p) => p.stock_qty > 0 && p.stock_qty < p.min_stock_qty).length;
   const outStock = products.filter((p) => p.stock_qty === 0).length;
   const synced = products.filter((p) => p.shopify_sync_status === 'Synced').length;
+  const printableCount = filtered.filter((p) => p.barcode).length;
 
   function stockBadge(p: Product) {
     if (p.stock_qty === 0) return <Badge color="red">Out of Stock</Badge>;
@@ -134,6 +137,7 @@ export default function Products() {
             <select value={syncFilter} onChange={(e) => setSyncFilter(e.target.value)} className="h-8 rounded-md border border-slate-200 px-2 text-[11px] outline-none">
               {['All', 'Synced', 'Pending', 'Failed', 'Not Synced'].map((s) => <option key={s}>{s}</option>)}
             </select>
+            <button onClick={() => print(filtered.filter((p) => p.barcode).map((p) => ({ product: p })))} disabled={printableCount === 0} title={printableCount === 0 ? 'No products in the current filter have a barcode' : `Print one label per filtered product (${printableCount})`} className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"><Printer size={14} /> Print Labels{printableCount > 0 ? ` (${printableCount})` : ''}</button>
             <button className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"><Download size={14} /> Export</button>
             <button onClick={() => setDeleteTarget({ mode: 'all' })} className="flex h-8 items-center gap-1.5 rounded-md border border-red-200 px-3 text-[11px] font-semibold text-red-600 hover:bg-red-50"><Trash2 size={14} /> Delete All</button>
             <button onClick={() => setShowAdd(true)} className="flex h-8 items-center gap-1.5 rounded-md bg-[#4714a1] px-3 text-[11px] font-bold text-white hover:bg-[#5419b5]"><Plus size={14} /> Add Product</button>
@@ -143,7 +147,7 @@ export default function Products() {
           <table className="w-full text-[11px]">
             <thead className="bg-slate-50 text-[9px] uppercase tracking-wider text-slate-400">
               <tr>
-                {['Image', 'Name / SKU', 'Category', 'Purity', 'Gross Wt', 'Net Wt', 'Stone Wt', 'Price', 'Stock', 'Stock Status', 'Shopify', 'Status', 'Actions'].map((h) => <th key={h} className="px-3 py-2.5 text-left font-bold">{h}</th>)}
+                {['Image', 'Name / SKU', 'Barcode', 'Category', 'Purity', 'Gross Wt', 'Net Wt', 'Stone Wt', 'Price', 'Stock', 'Stock Status', 'Shopify', 'Status', 'Actions'].map((h) => <th key={h} className="px-3 py-2.5 text-left font-bold">{h}</th>)}
               </tr>
             </thead>
             <tbody>
@@ -151,6 +155,7 @@ export default function Products() {
                 <tr key={p.id} className="border-t border-slate-50 hover:bg-slate-50/50">
                   <td className="px-3 py-2.5"><ProductThumb src={p.thumb_url ?? p.image_url} alt={p.name} /></td>
                   <td className="px-3 py-2.5"><p className="font-bold">{p.name}</p><p className="text-[9px] text-slate-400">{p.sku}</p></td>
+                  <td className="px-3 py-2.5 font-mono text-[10px] text-slate-600">{p.barcode || <span className="font-sans text-slate-300">—</span>}</td>
                   <td className="px-3 py-2.5 text-slate-500">{p.category}</td>
                   <td className="px-3 py-2.5"><Badge color="slate">{p.purity}</Badge></td>
                   <td className="px-3 py-2.5 text-slate-500">{p.gross_weight.toFixed(3)}g</td>
@@ -163,6 +168,7 @@ export default function Products() {
                   <td className="px-3 py-2.5"><Badge color={p.status === 'Active' ? 'green' : 'slate'}>{p.status}</Badge></td>
                   <td className="px-3 py-2.5"><div className="flex items-center gap-1.5">
                     <button onClick={() => setSelected(p)} className="grid h-6 w-6 place-items-center rounded bg-slate-100 text-slate-500 hover:bg-slate-200"><Eye size={12} /></button>
+                    <button onClick={() => print([{ product: p }])} disabled={!p.barcode} title={p.barcode ? `Print label for ${p.sku}` : `${p.sku} has no barcode yet — open it to generate one`} className="grid h-6 w-6 place-items-center rounded bg-slate-100 text-slate-500 hover:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-40"><Printer size={12} /></button>
                     <button onClick={() => setEditProduct(p)} className="grid h-6 w-6 place-items-center rounded bg-slate-100 text-slate-500 hover:bg-slate-200"><Pencil size={12} /></button>
                     <button onClick={() => setDeleteTarget({ mode: 'single', product: p })} className="grid h-6 w-6 place-items-center rounded bg-red-50 text-red-500 hover:bg-red-100"><Trash2 size={12} /></button>
                   </div></td>
@@ -197,6 +203,8 @@ export default function Products() {
           </div>
         </div>
       )}
+
+      {sheet}
     </div>
   );
 }
@@ -208,6 +216,9 @@ function ProductDetail({ product: initialProduct, onBack, onEdit }: { product: P
   const { currentRate: rate } = useSilverRate();
   const [syncing, setSyncing] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  const [generating, setGenerating] = useState(false);
+  const [barcodeError, setBarcodeError] = useState<string | null>(null);
+  const { print, sheet } = useBarcodePrint();
 
   useEffect(() => {
     api<StockHistory[]>(`/api/products/${product.id}/movements?limit=50`).then(setHistory).catch(() => setHistory([]));
@@ -238,6 +249,17 @@ function ProductDetail({ product: initialProduct, onBack, onEdit }: { product: P
     } finally { setSyncing(false); }
   }
 
+  async function generateBarcode() {
+    setGenerating(true);
+    setBarcodeError(null);
+    try {
+      const result = await api<{ id: string; barcode: string }>(`/api/products/${product.id}/barcode/generate`, { method: 'POST' });
+      setProduct((current) => ({ ...current, barcode: result.barcode }));
+    } catch (error) {
+      setBarcodeError(error instanceof Error ? error.message : 'Unable to generate a barcode');
+    } finally { setGenerating(false); }
+  }
+
   return (
     <div className="space-y-3">
       <div className="flex items-center gap-3">
@@ -245,7 +267,10 @@ function ProductDetail({ product: initialProduct, onBack, onEdit }: { product: P
         <h2 className="text-base font-bold">{product.name}</h2>
         <Badge color="slate">{product.sku}</Badge>
         <Badge color={product.status === 'Active' ? 'green' : 'slate'}>{product.status}</Badge>
-        <button onClick={onEdit} className="ml-auto flex items-center gap-1.5 rounded-md border border-slate-200 px-3 py-1.5 text-[10px] font-semibold text-slate-600 hover:bg-slate-50"><Pencil size={13} /> Edit</button>
+        <div className="ml-auto flex items-center gap-2">
+          <button onClick={() => print([{ product, price: inr(subtotal) }])} disabled={!product.barcode} title={product.barcode ? 'Print a 52mm Code 128 label for this product' : 'Generate a barcode first'} className="flex items-center gap-1.5 rounded-md border border-slate-200 px-3 py-1.5 text-[10px] font-semibold text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"><Printer size={13} /> Print Label</button>
+          <button onClick={onEdit} className="flex items-center gap-1.5 rounded-md border border-slate-200 px-3 py-1.5 text-[10px] font-semibold text-slate-600 hover:bg-slate-50"><Pencil size={13} /> Edit</button>
+        </div>
       </div>
 
       <div className="grid gap-3 xl:grid-cols-3">
@@ -253,6 +278,22 @@ function ProductDetail({ product: initialProduct, onBack, onEdit }: { product: P
           <div className="mb-4 grid place-items-center rounded-lg bg-slate-50 py-8"><div className="grid h-20 w-20 place-items-center rounded-xl bg-purple-50 text-[#6f39bd]"><Gem size={36} /></div></div>
           <div className="space-y-2 text-[11px]">
             {[['Product Name', product.name], ['SKU', product.sku], ['Barcode', product.barcode || '—'], ['Category', product.category], ['Collection', product.collection || '—'], ['Purity', product.purity], ['Hallmark', product.hallmark || '—']].map(([k, v]) => <div key={k} className="flex justify-between border-b border-slate-50 pb-1.5"><span className="text-slate-500">{k}</span><b className="text-right">{v}</b></div>)}
+          </div>
+
+          <div className="mt-3 rounded-lg border border-slate-100 p-3">
+            <p className="mb-2 text-[9px] font-bold uppercase text-slate-400">Barcode label</p>
+            {product.barcode ? (
+              <>
+                <ProductLabel product={product} price={inr(subtotal)} />
+                <p className="mt-2 text-[9px] text-slate-400">52mm Code 128 label. Printing outputs this label only, not the page around it.</p>
+              </>
+            ) : (
+              <div className="space-y-2">
+                <p className="text-[11px] text-slate-500">No barcode assigned. Generate one to make this product printable.</p>
+                <button onClick={generateBarcode} disabled={generating} className="rounded-md bg-[#4714a1] px-3 py-1.5 text-[10px] font-bold text-white hover:bg-[#5419b5] disabled:opacity-50">{generating ? 'Generating...' : 'Generate Barcode'}</button>
+              </div>
+            )}
+            {barcodeError && <p className="mt-2 text-[10px] font-semibold text-red-500">{barcodeError}</p>}
           </div>
         </Panel>
 
@@ -320,6 +361,8 @@ function ProductDetail({ product: initialProduct, onBack, onEdit }: { product: P
           </div>
         )}
       </Panel>
+
+      {sheet}
     </div>
   );
 }

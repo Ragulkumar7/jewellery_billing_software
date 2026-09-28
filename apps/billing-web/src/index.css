@@ -18,3 +18,17 @@ button, input { font: inherit; }
 ::-webkit-scrollbar { width: 5px; height: 5px; }
 ::-webkit-scrollbar-thumb { background: #d9dce7; border-radius: 999px; }
 @media (max-width: 900px) { .ml-\[232px\] { margin-left: 0; } }
+
+/* Barcode label printing.
+   The print sheet is a body-level portal (see barcode-print-sheet.tsx) so a
+   label job can be isolated from the ERP chrome without hiding nodes by class
+   name, which would couple printing to whichever view happens to be open.
+   `barcode-print-active` is applied only while a label job is pending, so the
+   report views that call window.print() directly keep printing the whole page. */
+#barcode-print-root { display: none; }
+@media print {
+  body.barcode-print-active > *:not(#barcode-print-root) { display: none !important; }
+  #barcode-print-root { display: block !important; }
+  body.barcode-print-active { margin: 0; }
+  @page { margin: 5mm; }
+}
