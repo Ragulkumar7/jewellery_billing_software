@@ -4,10 +4,15 @@
 export type SystemUser = {
   id: string;
   name: string;
+  first_name?: string | null;
+  last_name?: string | null;
   username: string;
   email: string;
   role: string;
+  role_id: string | null;
   status: string;
+  force_password_change: boolean;
+  account_expires_at: string | null;
   last_login: string | null;
   created_at: string;
 };
