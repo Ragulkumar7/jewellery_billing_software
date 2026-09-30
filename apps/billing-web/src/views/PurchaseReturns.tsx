@@ -3,9 +3,12 @@ import { Plus, Search, Eye, X, RotateCcw, FileText, AlertTriangle, CheckCircle2,
 import { inr } from '@/lib/currency';
 import { round2 } from '@/lib/math';
 import { Badge, EmptyState, statusColor } from '@/components/ui';
+import { DocumentPrintButton } from '@/components/document-print';
 import { api } from '@/lib/api';
 
 type Permissions = string[];
+
+const purchaseReturnPrintPath = (id: string) => `/api/purchase-returns/${id}/print`;
 
 type PurchaseReturn = {
   id: string;
@@ -246,6 +249,7 @@ function ReturnDetail({ permissions, data, onBack, onRefresh }: { permissions: P
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-3"><button onClick={onBack} className="grid h-8 w-8 place-items-center rounded-full border border-slate-200 text-slate-500 hover:bg-slate-50">←</button><h2 className="text-base font-bold">Return {r.return_number}</h2><Badge color={statusColor(r.status)}>{r.status}</Badge></div>
+        <DocumentPrintButton id={r.id} path={purchaseReturnPrintPath} label="debit note" permissions={permissions} permission="purchase.return.view"/>
       </div>
       <div className="grid gap-3 xl:grid-cols-[1fr_280px]">
         <div className="rounded-xl border border-slate-100 bg-white p-5 shadow-sm">

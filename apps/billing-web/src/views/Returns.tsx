@@ -5,9 +5,14 @@ import {
 import { inr } from '@/lib/currency';
 import { type SalesReturn, type ReturnItem, type Invoice, type InvoiceItem } from '@/lib/types';
 import { Badge, EmptyState, Panel, statusColor } from '@/components/ui';
+import { DocumentPrintButton } from '@/components/document-print';
 import { api } from '@/lib/api';
 
-export default function Returns() {
+type Permissions = string[];
+
+const salesReturnPrintPath = (id: string) => `/api/sales/returns/${id}/print`;
+
+export default function Returns({ permissions }: { permissions: Permissions }) {
   const [returns, setReturns] = useState<SalesReturn[]>([]);
   const [search, setSearch] = useState('');
   const [showCreate, setShowCreate] = useState(false);
@@ -44,7 +49,7 @@ export default function Returns() {
     } catch { setItems([]); }
   }
 
-  if (selected) return <ReturnDetail ret={selected} items={items} onBack={() => setSelected(null)} />;
+  if (selected) return <ReturnDetail ret={selected} items={items} onBack={() => setSelected(null)} permissions={permissions} />;
   if (showCreate) return <CreateReturn onBack={() => { setShowCreate(false); load(); }} />;
 
   return (
@@ -104,10 +109,13 @@ export default function Returns() {
   );
 }
 
-function ReturnDetail({ ret, items, onBack }: { ret: SalesReturn; items: ReturnItem[]; onBack: () => void }) {
+function ReturnDetail({ ret, items, onBack, permissions }: { ret: SalesReturn; items: ReturnItem[]; onBack: () => void; permissions: Permissions }) {
   return (
     <div className="space-y-3">
-      <div className="flex items-center gap-3"><button onClick={onBack} className="grid h-8 w-8 place-items-center rounded-full border border-slate-200 text-slate-500 hover:bg-slate-50">←</button><h2 className="text-base font-bold">Return {ret.return_number}</h2><Badge color={statusColor(ret.status)}>{ret.status}</Badge></div>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-3"><button onClick={onBack} className="grid h-8 w-8 place-items-center rounded-full border border-slate-200 text-slate-500 hover:bg-slate-50">←</button><h2 className="text-base font-bold">Return {ret.return_number}</h2><Badge color={statusColor(ret.status)}>{ret.status}</Badge></div>
+        <DocumentPrintButton id={ret.id} path={salesReturnPrintPath} label="credit note" permissions={permissions} permission="sales.return.view"/>
+      </div>
       <div className="grid gap-3 xl:grid-cols-[1fr_300px]">
         <Panel title="Returned Items" icon={RotateCcw}>
           {items.length === 0 ? <EmptyState message="No items in this return" /> : (

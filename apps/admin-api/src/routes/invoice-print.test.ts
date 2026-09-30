@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { authenticate, requireScope, scopeFilter, type AuthenticatedRequest } from "../middleware/authorization.js";
 
 const salesSource = readFileSync(join(import.meta.dirname, "sales.ts"), "utf-8");
+const printQuerySource = readFileSync(join(import.meta.dirname, "../services/document-print-query.ts"), "utf-8");
 
 const PRINT_ROUTE = 'salesRouter.get("/api/sales/invoices/:id/print"';
 
@@ -73,11 +74,14 @@ test("invoice print route: projects every field the renderer reads", () => {
 });
 
 test("invoice print route: resolves each line's image from that line's own product", () => {
-  const selection = salesSource.slice(
-    salesSource.indexOf("coalesce((select pm.thumb_url"),
-    salesSource.indexOf("from invoice_items it where it.invoice_id = $1"),
+  // The media fallback chain is shared by all six print routes, so these
+  // assertions target the fragment each route interpolates rather than one route.
+  assert.match(salesSource, /\$\{printItemImageSelect\}/, "the print route must interpolate the shared image selection");
+
+  const selection = printQuerySource.slice(
+    printQuerySource.indexOf("export const printItemImageSelect"),
   );
-  assert.notEqual(selection, "", "the print route must still select a line image");
+  assert.notEqual(selection, "", "the shared print query must define a line image selection");
 
   assert.match(selection, /select pm\.thumb_url from product_media pm where pm\.product_id = it\.product_id and pm\.thumb_url is not null order by pm\.position limit 1/);
   assert.match(selection, /select pm\.src from product_media pm where pm\.product_id = it\.product_id order by pm\.position limit 1/);

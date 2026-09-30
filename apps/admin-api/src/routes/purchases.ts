@@ -5,6 +5,11 @@ import { authenticate, requireScope, scopeFilter, type AuthenticatedRequest } fr
 import { badRequest, conflict, notFound } from "../middleware/http-error.js";
 import { patchEntries } from "../utils/patch-entries.js";
 import { computePurchaseTotals, derivePaymentStatus, round2 } from "../services/finance.js";
+import { PRINT_SETTING_KEYS, readPrintSettings } from "../services/document-print.js";
+import { printItemImageSelect } from "../services/document-print-query.js";
+import { renderPurchaseOrderDocument } from "../services/purchase-order-print.js";
+import { renderPurchaseInvoiceDocument } from "../services/purchase-invoice-print.js";
+import { renderPurchaseReturnDocument } from "../services/purchase-return-print.js";
 
 export const purchasesRouter: RouterType = Router();
 
@@ -238,6 +243,43 @@ purchasesRouter.get("/api/purchase-orders/:id", authenticate, requireScope("purc
       pool.query("select i.*, i.grand_total::float8 as grand_total from purchase_invoices i where i.po_id = $1 order by i.created_at", [order.id]),
     ]);
     res.json({ success: true, data: { order, items, grns: grnsResult.rows, invoices: invoicesResult.rows } });
+  } catch (error) { next(error); }
+});
+
+purchasesRouter.get("/api/purchase-orders/:id/print", authenticate, requireScope("purchase.order.view", "o.created_by"), async (req, res, next) => {
+  if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
+  try {
+    const params: unknown[] = [req.params.id];
+    const ownerFilter = scopeFilter(req, "purchase.order.view", "o.created_by", params);
+    const orderResult = await pool.query(
+      `select o.po_number, to_char(o.po_date, 'YYYY-MM-DD') as po_date, to_char(o.expected_delivery, 'YYYY-MM-DD') as expected_delivery,
+              o.status, o.notes,
+              o.subtotal::float8 as subtotal, o.discount::float8 as discount, o.gst_amount::float8 as gst_amount,
+              o.round_off::float8 as round_off, o.grand_total::float8 as grand_total,
+              s.name as supplier_name, s.mobile as supplier_mobile, s.address as supplier_address, s.gst_number as supplier_gst_number
+       from purchase_orders o left join suppliers s on s.id = o.supplier_id
+       where o.id = $1${ownerFilter ? ` and ${ownerFilter}` : ""}`, params,
+    );
+    const order = orderResult.rows[0];
+    if (!order) return res.status(404).json({ success: false, message: "Purchase order not found" });
+
+    const itemsResult = await pool.query(
+      `select it.sku, it.name, it.purity, it.unit, it.net_weight::float8 as net_weight, it.quantity,
+              it.unit_cost::float8 as unit_cost, it.line_total::float8 as line_total,
+              ${printItemImageSelect}
+       from po_items it where it.po_id = $1 order by it.created_at`, [req.params.id],
+    );
+
+    const settingsResult = await pool.query(
+      "select setting_key, setting_value from settings where setting_key = any($1)", [PRINT_SETTING_KEYS],
+    );
+
+    const html = renderPurchaseOrderDocument(
+      order,
+      itemsResult.rows,
+      readPrintSettings(settingsResult.rows),
+    );
+    res.type("html").send(html);
   } catch (error) { next(error); }
 });
 
@@ -528,6 +570,57 @@ purchasesRouter.get("/api/purchase-invoices/:id", authenticate, requireScope("pu
   } catch (error) { next(error); }
 });
 
+purchasesRouter.get("/api/purchase-invoices/:id/print", authenticate, requireScope("purchase.invoice.view", "i.created_by"), async (req, res, next) => {
+  if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
+  try {
+    const params: unknown[] = [req.params.id];
+    const ownerFilter = scopeFilter(req, "purchase.invoice.view", "i.created_by", params);
+    const invoiceResult = await pool.query(
+      `select i.pi_number, i.supplier_invoice_number, to_char(i.pi_date, 'YYYY-MM-DD') as pi_date,
+              to_char(i.due_date, 'YYYY-MM-DD') as due_date, i.status, i.payment_status, i.notes,
+              i.subtotal::float8 as subtotal, i.discount::float8 as discount, i.gst_amount::float8 as gst_amount,
+              i.round_off::float8 as round_off, i.grand_total::float8 as grand_total,
+              i.amount_paid::float8 as amount_paid, i.outstanding_balance::float8 as outstanding_balance,
+              s.name as supplier_name, s.mobile as supplier_mobile, s.address as supplier_address, s.gst_number as supplier_gst_number,
+              o.po_number, g.grn_number
+       from purchase_invoices i
+       left join suppliers s on s.id = i.supplier_id
+       left join purchase_orders o on o.id = i.po_id
+       left join grns g on g.id = i.grn_id
+       where i.id = $1${ownerFilter ? ` and ${ownerFilter}` : ""}`, params,
+    );
+    const invoice = invoiceResult.rows[0];
+    if (!invoice) return res.status(404).json({ success: false, message: "Purchase invoice not found" });
+
+    const itemsResult = await pool.query(
+      `select it.sku, it.name, it.quantity, it.unit_cost::float8 as unit_cost, it.line_total::float8 as line_total,
+              it.gst_rate::float8 as gst_rate, it.gst_amount::float8 as gst_amount,
+              ${printItemImageSelect}
+       from pi_items it where it.pi_id = $1 order by it.created_at`, [req.params.id],
+    );
+
+    // Payments link by the denormalized `reference = pi_number` string, not a
+    // foreign key, so the printed ledger can never silently disagree with the screen.
+    const paymentsResult = await pool.query(
+      `select payment_number, to_char(created_at, 'YYYY-MM-DD') as payment_date, payment_type, payment_method, reference,
+              amount::float8 as amount, status
+       from payments where reference = $1 order by created_at`, [invoice.pi_number],
+    );
+
+    const settingsResult = await pool.query(
+      "select setting_key, setting_value from settings where setting_key = any($1)", [PRINT_SETTING_KEYS],
+    );
+
+    const html = renderPurchaseInvoiceDocument(
+      invoice,
+      itemsResult.rows,
+      paymentsResult.rows,
+      readPrintSettings(settingsResult.rows),
+    );
+    res.type("html").send(html);
+  } catch (error) { next(error); }
+});
+
 const piStatusSchema = z.object({ action: z.enum(["Approve", "Cancel"]), reason: z.string().max(1000).optional().nullable() });
 
 purchasesRouter.post("/api/purchase-invoices/:id/status", authenticate, requireScope("purchase.invoice.view", "created_by"), async (req: AuthenticatedRequest, res, next) => {
@@ -701,6 +794,43 @@ purchasesRouter.get("/api/purchase-returns/:id", authenticate, requireScope("pur
     if (!ret) return res.status(404).json({ success: false, message: "Purchase return not found" });
     const itemsResult = await pool.query("select it.*, it.quantity::float8 as quantity, it.unit_cost::float8 as unit_cost, it.line_total::float8 as line_total from pr_items it where it.return_id = $1 order by it.created_at", [ret.id]);
     res.json({ success: true, data: { purchaseReturn: ret, items: itemsResult.rows } });
+  } catch (error) { next(error); }
+});
+
+purchasesRouter.get("/api/purchase-returns/:id/print", authenticate, requireScope("purchase.return.view", "r.created_by"), async (req, res, next) => {
+  if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
+  try {
+    const params: unknown[] = [req.params.id];
+    const ownerFilter = scopeFilter(req, "purchase.return.view", "r.created_by", params);
+    const returnResult = await pool.query(
+      `select r.return_number, to_char(r.return_date, 'YYYY-MM-DD') as return_date, r.status, r.reason, r.remarks,
+              r.grand_total::float8 as grand_total,
+              s.name as supplier_name, s.mobile as supplier_mobile, g.grn_number, i.pi_number as invoice_number
+       from purchase_returns r
+       left join suppliers s on s.id = r.supplier_id
+       left join grns g on g.id = r.grn_id
+       left join purchase_invoices i on i.id = r.invoice_id
+       where r.id = $1${ownerFilter ? ` and ${ownerFilter}` : ""}`, params,
+    );
+    const ret = returnResult.rows[0];
+    if (!ret) return res.status(404).json({ success: false, message: "Purchase return not found" });
+
+    const itemsResult = await pool.query(
+      `select it.sku, it.name, it.quantity, it.unit_cost::float8 as unit_cost, it.line_total::float8 as line_total, it.reason,
+              ${printItemImageSelect}
+       from pr_items it where it.return_id = $1 order by it.created_at`, [req.params.id],
+    );
+
+    const settingsResult = await pool.query(
+      "select setting_key, setting_value from settings where setting_key = any($1)", [PRINT_SETTING_KEYS],
+    );
+
+    const html = renderPurchaseReturnDocument(
+      ret,
+      itemsResult.rows,
+      readPrintSettings(settingsResult.rows),
+    );
+    res.type("html").send(html);
   } catch (error) { next(error); }
 });
 

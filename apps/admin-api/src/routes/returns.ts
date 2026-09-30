@@ -5,6 +5,9 @@ import { processSalesReturn } from "../services/sales-returns.js";
 import { authenticate, requireScope, scopeFilter, type AuthenticatedRequest } from "../middleware/authorization.js";
 import { conflict, notFound } from "../middleware/http-error.js";
 import { round2 } from "../services/finance.js";
+import { PRINT_SETTING_KEYS, readPrintSettings } from "../services/document-print.js";
+import { printItemImageSelect } from "../services/document-print-query.js";
+import { renderSalesReturnDocument } from "../services/sales-return-print.js";
 
 // Client prices/totals/returnType are deliberately excluded from the schema
 // (never trusted); zod strips them, keeping the legacy frontend payload valid.
@@ -108,6 +111,47 @@ returnsRouter.get("/api/sales/returns/:id", authenticate, requireScope("sales.re
       [req.params.id],
     );
     res.json({ success: true, data: { salesReturn: ret, items: itemsResult.rows } });
+  } catch (error) { next(error); }
+});
+
+returnsRouter.get("/api/sales/returns/:id/print", authenticate, requireScope("sales.return.view", "r.created_by"), async (req, res, next) => {
+  if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
+  try {
+    const params: unknown[] = [req.params.id];
+    const ownerFilter = scopeFilter(req, "sales.return.view", "r.created_by", params);
+    const returnResult = await pool.query(
+      `select r.return_number, to_char(r.return_date, 'YYYY-MM-DD') as return_date, r.status, r.return_type, r.refund_type,
+              r.reason, r.processed_by,
+              r.subtotal::float8 as subtotal, r.gst_amount::float8 as gst_amount, r.grand_total::float8 as grand_total,
+              r.customer_name, c.mobile as customer_mobile, i.invoice_number
+       from sales_returns r
+       left join customers c on c.id = r.customer_id
+       left join invoices i on i.id = r.invoice_id
+       where r.id = $1${ownerFilter ? ` and ${ownerFilter}` : ""}`, params,
+    );
+    const ret = returnResult.rows[0];
+    if (!ret) return res.status(404).json({ success: false, message: "Sales return not found" });
+
+    // return_items stores only quantities and money, so the description has to
+    // come from the original invoice line each return item points at.
+    const itemsResult = await pool.query(
+      `select it.quantity::float8 as quantity, it.unit_price::float8 as unit_price, it.line_total::float8 as line_total,
+              ii.sku, ii.name,
+              ${printItemImageSelect}
+       from return_items it left join invoice_items ii on ii.id = it.invoice_item_id
+       where it.return_id = $1 order by it.created_at`, [req.params.id],
+    );
+
+    const settingsResult = await pool.query(
+      "select setting_key, setting_value from settings where setting_key = any($1)", [PRINT_SETTING_KEYS],
+    );
+
+    const html = renderSalesReturnDocument(
+      ret,
+      itemsResult.rows,
+      readPrintSettings(settingsResult.rows),
+    );
+    res.type("html").send(html);
   } catch (error) { next(error); }
 });
 

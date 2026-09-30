@@ -4,6 +4,9 @@ import { pool } from "../db/pool.js";
 import { authenticate, requireScope, scopeFilter, type AuthenticatedRequest } from "../middleware/authorization.js";
 import { badRequest, conflict, notFound } from "../middleware/http-error.js";
 import { renderInvoiceDocument } from "../services/invoice-print.js";
+import { PRINT_SETTING_KEYS, readPrintSettings } from "../services/document-print.js";
+import { printItemImageSelect } from "../services/document-print-query.js";
+import { renderSalesOrderDocument } from "../services/sales-order-print.js";
 import { calculateUnitPrice, getCurrentSilverRate, isSilverRateValid, silverRateAllowed } from "../services/pricing.js";
 import { ledgerSign } from "../services/accounting-rules.js";
 import { restockCancellation } from "../services/sales-cancellation.js";
@@ -582,42 +585,6 @@ salesRouter.post("/api/sales/invoices/:id/price-override", authenticate, require
 // Printable invoice. Stays authenticated and RBAC-scoped: it must never be
 // reachable by direct browser navigation (which carries no bearer token);
 // the ERP fetches it through the authenticated API client instead.
-const PRINT_SETTING_KEYS = [
-  "business_name",
-  "business_logo",
-  "business_address",
-  "business_contact",
-  "business_gst_number",
-  "invoice_terms",
-  "invoice_date_format",
-  "invoice_print_format",
-];
-
-function readPrintSettings(rows: { setting_key: string; setting_value: unknown }[]) {
-  const read = (key: string): string | null => {
-    const row = rows.find((candidate) => candidate.setting_key === key);
-    if (!row) return null;
-    const raw = row.setting_value;
-    // setting_value is jsonb wrapped as {"value": ...}; a bare scalar is also accepted.
-    const value = raw && typeof raw === "object" && "value" in (raw as Record<string, unknown>)
-      ? (raw as Record<string, unknown>).value
-      : raw;
-    if (value === null || value === undefined) return null;
-    const text = String(value).trim();
-    return text ? text : null;
-  };
-  return {
-    businessName: read("business_name"),
-    businessLogo: read("business_logo"),
-    businessAddress: read("business_address"),
-    businessContact: read("business_contact"),
-    businessGstNumber: read("business_gst_number"),
-    invoiceTerms: read("invoice_terms"),
-    dateFormat: read("invoice_date_format") ?? "DD/MM/YYYY",
-    printFormat: read("invoice_print_format") ?? "A4",
-  };
-}
-
 salesRouter.get("/api/sales/invoices/:id/print", authenticate, requireScope("sales.invoice.print", "salesperson_id"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
@@ -648,9 +615,7 @@ salesRouter.get("/api/sales/invoices/:id/print", authenticate, requireScope("sal
               it.stone_charge::float8 as stone_charge, it.other_charge::float8 as other_charge,
               it.gst_rate::float8 as gst_rate, it.quantity,
               it.unit_price::float8 as unit_price, it.line_total::float8 as line_total,
-              coalesce((select pm.thumb_url from product_media pm where pm.product_id = it.product_id and pm.thumb_url is not null order by pm.position limit 1),
-                       (select pm.src from product_media pm where pm.product_id = it.product_id order by pm.position limit 1),
-                       (select p.image_url from products p where p.id = it.product_id)) as image_src
+              ${printItemImageSelect}
        from invoice_items it where it.invoice_id = $1 order by it.created_at`, [req.params.id],
     );
 
@@ -775,6 +740,46 @@ salesRouter.get("/api/sales/orders/:id", authenticate, requireScope("sales.order
        from sales_order_items where order_id = $1 order by created_at`, [order.id],
     );
     res.json({ success: true, data: { order, items: itemsResult.rows } });
+  } catch (error) { next(error); }
+});
+
+// Printable sales order. Reuses the sales.order.view scope rather than adding a
+// print-only permission: printing exposes the same columns the detail view
+// already returns, so it grants no access the viewer does not already have.
+salesRouter.get("/api/sales/orders/:id/print", authenticate, requireScope("sales.order.view", "o.created_by"), async (req, res, next) => {
+  if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
+  try {
+    const params: unknown[] = [req.params.id];
+    const ownerFilter = scopeFilter(req, "sales.order.view", "o.created_by", params);
+    const orderResult = await pool.query(
+      `select o.order_number, to_char(o.order_date, 'YYYY-MM-DD') as order_date, o.status, o.source, o.shopify_order_id, o.notes,
+              o.subtotal::float8 as subtotal, o.discount::float8 as discount, o.gst_amount::float8 as gst_amount,
+              o.round_off::float8 as round_off, o.grand_total::float8 as grand_total, o.advance_amount::float8 as advance_amount,
+              c.name as customer_name, c.mobile as customer_mobile, c.billing_address, c.gst_number as customer_gst_number
+       from sales_orders o left join customers c on c.id = o.customer_id
+       where o.id = $1${ownerFilter ? ` and ${ownerFilter}` : ""}`, params,
+    );
+    const order = orderResult.rows[0];
+    if (!order) return res.status(404).json({ success: false, message: "Order not found" });
+
+    const itemsResult = await pool.query(
+      `select it.sku, it.name, it.purity,
+              it.net_weight::float8 as net_weight, it.gst_rate::float8 as gst_rate, it.quantity,
+              it.unit_price::float8 as unit_price, it.line_total::float8 as line_total,
+              ${printItemImageSelect}
+       from sales_order_items it where it.order_id = $1 order by it.created_at`, [req.params.id],
+    );
+
+    const settingsResult = await pool.query(
+      "select setting_key, setting_value from settings where setting_key = any($1)", [PRINT_SETTING_KEYS],
+    );
+
+    const html = renderSalesOrderDocument(
+      order,
+      itemsResult.rows,
+      readPrintSettings(settingsResult.rows),
+    );
+    res.type("html").send(html);
   } catch (error) { next(error); }
 });
 

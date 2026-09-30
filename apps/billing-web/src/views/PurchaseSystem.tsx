@@ -2,9 +2,12 @@ import { useEffect, useState } from 'react';
 import { Search, Wallet, FileText, TrendingUp, CircleDollarSign, Receipt, X, CheckCircle2, ArrowRight, Ban, Eye } from 'lucide-react';
 import { inr } from '@/lib/currency';
 import { Badge, EmptyState, statusColor } from '@/components/ui';
+import { DocumentPrintButton } from '@/components/document-print';
 import { api } from '@/lib/api';
 
 type Permissions = string[];
+
+const purchaseInvoicePrintPath = (id: string) => `/api/purchase-invoices/${id}/print`;
 
 type PurchaseInvoice = {
   id: string;
@@ -162,6 +165,7 @@ function InvoiceDetail({ permissions, data, onBack, onRefresh, onNavigate }: { p
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-3"><button onClick={onBack} className="grid h-8 w-8 place-items-center rounded-full border border-slate-200 text-slate-500 hover:bg-slate-50">←</button><h2 className="text-base font-bold">{invoice.pi_number}</h2><Badge color={statusColor(invoice.payment_status)}>{invoice.payment_status}</Badge></div>
+        <DocumentPrintButton id={invoice.id} path={purchaseInvoicePrintPath} label="purchase invoice" permissions={permissions} permission="purchase.invoice.view"/>
       </div>
       <div className="grid gap-3 xl:grid-cols-[1fr_280px]">
         <div className="rounded-xl border border-slate-100 bg-white p-5 shadow-sm">
