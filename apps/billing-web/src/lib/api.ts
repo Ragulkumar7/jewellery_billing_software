@@ -35,6 +35,21 @@ export async function api<T>(path: string, options?: RequestInit): Promise<T> {
   return body.data as T;
 }
 
+// Fetches a non-JSON (HTML) endpoint with the same bearer session as `api`.
+// Do NOT replace this with window.open(API_URL + path): a browser navigation
+// carries no Authorization header, which is how invoice printing broke.
+export async function apiText(path: string): Promise<string> {
+  const token = getToken();
+  const response = await fetch(`${API_URL}${path}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    throw new ApiError(response.status, (body as { message?: string }).message || 'Request failed');
+  }
+  return response.text();
+}
+
 export async function login(identity: string, password: string) {
   const response = await fetch(`${API_URL}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ identity, password }) });
   const body = await response.json();

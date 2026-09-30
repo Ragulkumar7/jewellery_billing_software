@@ -10,7 +10,8 @@ import { type Product, type HeldBill, type Payment } from '@/lib/types';
 import { importShopifyCustomer, searchCustomers, type CustomerSelection } from '@/lib/customer-search';
 import { Badge, EmptyState, Panel, statusColor } from '@/components/ui';
 import { BarcodeScanner } from '@/components/barcode-scanner';
-import { API_URL, api } from '@/lib/api';
+import { useInvoicePrint } from '@/components/invoice-print';
+import { api } from '@/lib/api';
 import { useSilverRate } from '@/lib/silver-rate-context';
 import { loadRazorpayCheckout, type RazorpayCheckoutResponse } from '@/lib/razorpay';
 
@@ -59,6 +60,7 @@ export default function SalesInvoices({ permissions, onNavigate }: { permissions
   const [paymentFilter, setPaymentFilter] = useState('All');
   const [selected, setSelected] = useState<InvoiceDetailData | null>(null);
   const [totalCount, setTotalCount] = useState(0);
+  const { printInvoice, printingId, error: printError, clearError } = useInvoicePrint();
 
   const can = (perm: string) => permissions.includes('*') || permissions.includes(perm);
 
@@ -118,6 +120,14 @@ export default function SalesInvoices({ permissions, onNavigate }: { permissions
         })}
       </div>
 
+      {printError && (
+        <div role="alert" className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[11px] text-red-700">
+          <AlertTriangle size={14} className="mt-0.5 flex-none"/>
+          <span className="flex-1">{printError}</span>
+          <button onClick={clearError} className="flex-none text-red-500 hover:text-red-700" title="Dismiss"><X size={13}/></button>
+        </div>
+      )}
+
       <div className="rounded-xl border border-slate-100 bg-white shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-4 py-3">
           <p className="text-sm font-bold">Invoice List <span className="ml-1 text-[9px] font-semibold text-slate-400">{invoices.length} shown</span></p>
@@ -155,7 +165,7 @@ export default function SalesInvoices({ permissions, onNavigate }: { permissions
                   <td className="px-3 py-2.5">
                     <div className="flex items-center gap-1.5">
                       <button onClick={() => openDetail(inv.id)} className="grid h-6 w-6 place-items-center rounded bg-slate-100 text-slate-500 hover:bg-slate-200" title="View"><Eye size={12}/></button>
-                      <button onClick={() => window.open(`${API_URL}/api/sales/invoices/${inv.id}/print`, '_blank')} className="grid h-6 w-6 place-items-center rounded bg-slate-100 text-slate-500 hover:bg-slate-200" title="Print"><Printer size={12}/></button>
+                      <button onClick={() => printInvoice(inv.id)} disabled={printingId !== null} className="grid h-6 w-6 place-items-center rounded bg-slate-100 text-slate-500 hover:bg-slate-200 disabled:opacity-40" title="Print"><Printer size={12}/></button>
                     </div>
                   </td>
                 </tr>
@@ -512,6 +522,7 @@ function InvoiceDetail({ permissions, data, autoPayRzp, onBack, onRefresh }: { p
   const [overrideLine, setOverrideLine] = useState<InvoiceItemRow | null>(null);
   const [overridePrice, setOverridePrice] = useState('');
   const [overrideReason, setOverrideReason] = useState('');
+  const { printInvoice, printingId, error: printError, clearError } = useInvoicePrint();
 
   const can = (perm: string) => permissions.includes('*') || permissions.includes(perm);
 
@@ -637,7 +648,7 @@ function InvoiceDetail({ permissions, data, autoPayRzp, onBack, onRefresh }: { p
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-3"><button onClick={onBack} className="grid h-8 w-8 place-items-center rounded-full border border-slate-200 text-slate-500 hover:bg-slate-50">←</button><h2 className="text-base font-bold">Invoice {invoice.invoice_number}</h2><Badge color={statusColor(invoice.status)}>{invoice.status}</Badge><Badge color={invoice.source === 'Shopify' ? 'cyan' : 'violet'}>{invoice.source || 'Internal'}</Badge></div>
-        <button onClick={() => window.open(`${API_URL}/api/sales/invoices/${invoice.id}/print`, '_blank')} className="flex h-8 items-center gap-1.5 rounded-md bg-[#4714a1] px-3 text-[11px] font-bold text-white hover:bg-[#5419b5]"><Printer size={14}/> Print / PDF</button>
+        <button onClick={() => printInvoice(invoice.id)} disabled={printingId !== null} className="flex h-8 items-center gap-1.5 rounded-md bg-[#4714a1] px-3 text-[11px] font-bold text-white hover:bg-[#5419b5] disabled:opacity-50"><Printer size={14}/> {printingId === invoice.id ? 'Preparing…' : 'Print / PDF'}</button>
       </div>
       <div className="grid gap-3 xl:grid-cols-[1fr_300px]">
         <div className="rounded-xl border border-slate-100 bg-white p-5 shadow-sm">
@@ -694,7 +705,7 @@ function InvoiceDetail({ permissions, data, autoPayRzp, onBack, onRefresh }: { p
               {can('sales.invoice.cancel') && !['Draft', 'Cancelled', 'Returned'].includes(invoice.status) && (
                 <button onClick={() => setShowCancel(true)} className="flex items-center justify-center gap-1.5 rounded-md border border-red-200 py-2.5 text-[10px] font-bold text-red-600 hover:bg-red-50"><Ban size={13}/> Cancel</button>
               )}
-              <button onClick={() => window.open(`${API_URL}/api/sales/invoices/${invoice.id}/print`, '_blank')} className="flex items-center justify-center gap-1.5 rounded-md border border-slate-200 py-2.5 text-[10px] font-semibold text-slate-600 hover:bg-slate-50"><Printer size={13}/> Print</button>
+              <button onClick={() => printInvoice(invoice.id)} disabled={printingId !== null} className="flex items-center justify-center gap-1.5 rounded-md border border-slate-200 py-2.5 text-[10px] font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-50"><Printer size={13}/> {printingId === invoice.id ? 'Preparing…' : 'Print'}</button>
               {can('sales.invoice.price_override') && invoice.status === 'Draft' && items.length > 0 && (
                 <button onClick={() => { setOverrideLine(items[0]); setOverridePrice(String(items[0].unit_price)); setOverrideReason(''); setShowOverride(true); }} className="flex items-center justify-center gap-1.5 rounded-md border border-slate-200 py-2.5 text-[10px] font-semibold text-slate-600 hover:bg-slate-50"><Settings2 size={13}/> Price Override</button>
               )}
@@ -768,6 +779,14 @@ function InvoiceDetail({ permissions, data, autoPayRzp, onBack, onRefresh }: { p
               <button onClick={applyOverride} disabled={!!busy} className="rounded-md bg-[#4714a1] py-2 text-[10px] font-bold text-white disabled:opacity-50">{busy === 'override' ? 'Applying...' : 'Apply Override'}</button>
             </div>
           </div>
+        </div>
+      )}
+
+      {printError && (
+        <div role="alert" className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[11px] text-red-700">
+          <AlertTriangle size={14} className="mt-0.5 flex-none"/>
+          <span className="flex-1">{printError}</span>
+          <button onClick={clearError} className="flex-none text-red-500 hover:text-red-700" title="Dismiss"><X size={13}/></button>
         </div>
       )}
 

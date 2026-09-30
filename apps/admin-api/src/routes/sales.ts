@@ -2,8 +2,8 @@ import { Router, type Router as RouterType } from "express";
 import { z } from "zod";
 import { pool } from "../db/pool.js";
 import { authenticate, requireScope, scopeFilter, type AuthenticatedRequest } from "../middleware/authorization.js";
-import { escapeHtml } from "@repo/utils/string";
 import { badRequest, conflict, notFound } from "../middleware/http-error.js";
+import { renderInvoiceDocument } from "../services/invoice-print.js";
 import { calculateUnitPrice, getCurrentSilverRate, isSilverRateValid, silverRateAllowed } from "../services/pricing.js";
 import { ledgerSign } from "../services/accounting-rules.js";
 import { restockCancellation } from "../services/sales-cancellation.js";
@@ -579,25 +579,96 @@ salesRouter.post("/api/sales/invoices/:id/price-override", authenticate, require
   }
 });
 
-// Printable invoice (HTML). All DB values are HTML-escaped so product/customer
-// names (which can originate from Shopify) cannot inject markup into the page.
+// Printable invoice. Stays authenticated and RBAC-scoped: it must never be
+// reachable by direct browser navigation (which carries no bearer token);
+// the ERP fetches it through the authenticated API client instead.
+const PRINT_SETTING_KEYS = [
+  "business_name",
+  "business_logo",
+  "business_address",
+  "business_contact",
+  "business_gst_number",
+  "invoice_terms",
+  "invoice_date_format",
+  "invoice_print_format",
+];
+
+function readPrintSettings(rows: { setting_key: string; setting_value: unknown }[]) {
+  const read = (key: string): string | null => {
+    const row = rows.find((candidate) => candidate.setting_key === key);
+    if (!row) return null;
+    const raw = row.setting_value;
+    // setting_value is jsonb wrapped as {"value": ...}; a bare scalar is also accepted.
+    const value = raw && typeof raw === "object" && "value" in (raw as Record<string, unknown>)
+      ? (raw as Record<string, unknown>).value
+      : raw;
+    if (value === null || value === undefined) return null;
+    const text = String(value).trim();
+    return text ? text : null;
+  };
+  return {
+    businessName: read("business_name"),
+    businessLogo: read("business_logo"),
+    businessAddress: read("business_address"),
+    businessContact: read("business_contact"),
+    businessGstNumber: read("business_gst_number"),
+    invoiceTerms: read("invoice_terms"),
+    dateFormat: read("invoice_date_format") ?? "DD/MM/YYYY",
+    printFormat: read("invoice_print_format") ?? "A4",
+  };
+}
+
 salesRouter.get("/api/sales/invoices/:id/print", authenticate, requireScope("sales.invoice.print", "salesperson_id"), async (req, res, next) => {
   if (!pool) return res.status(503).json({ success: false, message: "DATABASE_URL is not configured" });
   try {
     const params: unknown[] = [req.params.id];
-    const ownerFilter = scopeFilter(req, "sales.invoice.print", "salesperson_id", params);
-    const invoiceResult = await pool.query(`select * from invoices where id = $1${ownerFilter ? ` and ${ownerFilter}` : ""}`, params);
+    const ownerFilter = scopeFilter(req, "sales.invoice.print", "i.salesperson_id", params);
+    const invoiceResult = await pool.query(
+      `select i.invoice_number, i.invoice_type, to_char(i.invoice_date, 'YYYY-MM-DD') as invoice_date,
+              i.status, i.payment_status,
+              i.customer_name, i.customer_mobile, i.source, i.shopify_order_id, i.notes, i.silver_rate::float8 as silver_rate,
+              i.subtotal::float8 as subtotal, i.discount::float8 as discount, i.gst_amount::float8 as gst_amount,
+              i.round_off::float8 as round_off, i.grand_total::float8 as grand_total, i.amount_paid::float8 as amount_paid,
+              i.outstanding_balance::float8 as outstanding_balance,
+              c.billing_address, c.shipping_address, c.gst_number as customer_gst_number, c.email as customer_email
+       from invoices i left join customers c on c.id = i.customer_id
+       where i.id = $1${ownerFilter ? ` and ${ownerFilter}` : ""}`, params,
+    );
     const invoice = invoiceResult.rows[0];
     if (!invoice) return res.status(404).json({ success: false, message: "Invoice not found" });
-    const itemsResult = await pool.query("select * from invoice_items where invoice_id = $1 order by created_at", [invoice.id]);
-    const e = escapeHtml;
-    const rows = itemsResult.rows.map((it) => `<tr><td>${e(it.name)}<br/><span style="color:#888;font-size:10px">${e(it.sku)}</span></td><td>${e(it.purity)}</td><td>${Number(it.net_weight)} g</td><td>₹${Number(it.silver_rate).toFixed(2)}</td><td>${it.quantity}</td><td>₹${Number(it.unit_price).toFixed(2)}</td><td>₹${Number(it.line_total).toFixed(2)}</td></tr>`).join("");
-    const html = `<!doctype html><html><head><meta charset="utf-8"/><title>Invoice ${invoice.invoice_number}</title><style>body{font-family:Arial,Helvetica,sans-serif;margin:0;padding:24px;color:#111}.head{display:flex;justify-content:space-between;border-bottom:2px solid #111;padding-bottom:12px;margin-bottom:16px}h1{font-size:18px;margin:0}.muted{color:#666;font-size:11px}table{width:100%;border-collapse:collapse;font-size:12px;margin-top:12px}th{background:#f1f1f1;text-align:left;padding:6px;font-size:11px}td{padding:6px;border-top:1px solid #eee}.totals{width:260px;margin-left:auto;margin-top:12px}.totals div{display:flex;justify-content:space-between;padding:4px 0;font-size:12px}.totals .grand{font-weight:bold;border-top:2px solid #111;margin-top:6px;padding-top:8px;font-size:14px}.status{display:inline-block;background:#f1f1f1;padding:2px 8px;border-radius:4px;font-size:11px}</style></head><body>
-    <div class="head"><div><h1>Opal Line Jewelry</h1><div class="muted">92.5 Sterling Silver Jewellery</div><div class="muted">Silver Rate (92.5): ₹${Number(invoice.silver_rate).toFixed(2)} / gm</div></div><div style="text-align:right"><div style="font-size:14px;font-weight:bold">TAX INVOICE</div><div class="muted">${e(invoice.invoice_number)}</div><div class="muted">${e(String(invoice.invoice_date))}</div><span class="status">${e(invoice.status)}</span></div></div>
-    <div style="display:flex;justify-content:space-between;font-size:12px"><div><div class="muted">BILL TO</div><div style="font-weight:bold;margin-top:4px">${e(invoice.customer_name)}</div><div class="muted">${e(invoice.customer_mobile)}</div></div><div style="text-align:right"><div class="muted">SOURCE</div><div style="font-weight:bold;margin-top:4px">${e(invoice.source)}</div><div class="muted">${invoice.shopify_order_id ? "Shopify Order " + e(invoice.shopify_order_id) : ""}</div></div></div>
-    <table><thead><tr><th>Item</th><th>Purity</th><th>Net Wt</th><th>Rate</th><th>Qty</th><th>Price</th><th>Total</th></tr></thead><tbody>${rows}</tbody></table>
-    <div class="totals"><div><span>Subtotal</span><span>₹${Number(invoice.subtotal + invoice.discount).toFixed(2)}</span></div><div><span>Discount</span><span>-₹${Number(invoice.discount).toFixed(2)}</span></div><div><span>GST</span><span>₹${Number(invoice.gst_amount).toFixed(2)}</span></div><div><span>Round Off</span><span>₹${Number(invoice.round_off).toFixed(2)}</span></div><div class="grand"><span>Grand Total</span><span>₹${Number(invoice.grand_total).toFixed(2)}</span></div><div><span>Amount Paid</span><span>₹${Number(invoice.amount_paid).toFixed(2)}</span></div><div><span>Outstanding</span><span>₹${Number(invoice.outstanding_balance).toFixed(2)}</span></div></div>
-    </body></html>`;
+
+    // One joined query for every line's image: no per-line request, and the
+    // thumbnail always belongs to the exact product_id on that line.
+    // Bound to req.params.id: the invoice projection above selects display
+    // columns only, so invoice.id would be undefined and silently match no rows.
+    const itemsResult = await pool.query(
+      `select it.sku, it.name, it.purity,
+              it.gross_weight::float8 as gross_weight, it.net_weight::float8 as net_weight, it.stone_weight::float8 as stone_weight,
+              it.silver_rate::float8 as silver_rate, it.making_charge::float8 as making_charge,
+              it.stone_charge::float8 as stone_charge, it.other_charge::float8 as other_charge,
+              it.gst_rate::float8 as gst_rate, it.quantity,
+              it.unit_price::float8 as unit_price, it.line_total::float8 as line_total,
+              coalesce((select pm.src from product_media pm where pm.product_id = it.product_id order by pm.position limit 1),
+                       (select p.image_url from products p where p.id = it.product_id)) as image_src
+       from invoice_items it where it.invoice_id = $1 order by it.created_at`, [req.params.id],
+    );
+
+    const paymentsResult = await pool.query(
+      `select payment_number, to_char(created_at, 'YYYY-MM-DD') as payment_date, payment_type, payment_method, reference,
+              amount::float8 as amount, status
+       from payments where reference = $1 order by created_at`, [invoice.invoice_number],
+    );
+
+    const settingsResult = await pool.query(
+      "select setting_key, setting_value from settings where setting_key = any($1)", [PRINT_SETTING_KEYS],
+    );
+
+    const html = renderInvoiceDocument(
+      invoice,
+      itemsResult.rows,
+      paymentsResult.rows,
+      readPrintSettings(settingsResult.rows),
+    );
     res.type("html").send(html);
   } catch (error) { next(error); }
 });
