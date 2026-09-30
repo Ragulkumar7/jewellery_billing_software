@@ -648,7 +648,8 @@ salesRouter.get("/api/sales/invoices/:id/print", authenticate, requireScope("sal
               it.stone_charge::float8 as stone_charge, it.other_charge::float8 as other_charge,
               it.gst_rate::float8 as gst_rate, it.quantity,
               it.unit_price::float8 as unit_price, it.line_total::float8 as line_total,
-              coalesce((select pm.src from product_media pm where pm.product_id = it.product_id order by pm.position limit 1),
+              coalesce((select pm.thumb_url from product_media pm where pm.product_id = it.product_id and pm.thumb_url is not null order by pm.position limit 1),
+                       (select pm.src from product_media pm where pm.product_id = it.product_id order by pm.position limit 1),
                        (select p.image_url from products p where p.id = it.product_id)) as image_src
        from invoice_items it where it.invoice_id = $1 order by it.created_at`, [req.params.id],
     );

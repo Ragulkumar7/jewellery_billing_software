@@ -5,6 +5,7 @@ import {
   safeMediaUrl,
   formatInvoiceDate,
   money,
+  BRAND_LOGO_PATH,
   type PrintInvoice,
   type PrintItem,
   type PrintPayment,
@@ -68,6 +69,17 @@ const item = (over: Partial<PrintItem> = {}): PrintItem => ({
   ...over,
 });
 
+const payment = (over: Partial<PrintPayment> = {}): PrintPayment => ({
+  payment_number: "PAY-2026-1096",
+  payment_date: "2026-09-27",
+  payment_type: "Invoice Payment",
+  payment_method: "UPI",
+  reference: "SI-2026-1092",
+  amount: 2894,
+  status: "Completed",
+  ...over,
+});
+
 const doc = (inv = invoice(), items = [item()], payments: PrintPayment[] = [], s = settings()) =>
   renderInvoiceDocument(inv, items, payments, s);
 
@@ -109,22 +121,43 @@ test("invoice print: omits the company name rather than inventing one when uncon
 
 test("invoice print: renders the configured logo when one exists", () => {
   const html = doc(invoice(), [item()], [], settings({ businessLogo: "https://cdn.example/logo.png" }));
-  assert.match(html, /<img class="logo" src="https:\/\/cdn\.example\/logo\.png"/);
+  assert.match(html, /<img class="logo" style="[^"]*" src="https:\/\/cdn\.example\/logo\.png"/);
 });
 
-test("invoice print: renders no logo element when no logo is configured", () => {
+test("invoice print: falls back to the bundled brand mark when no logo is configured", () => {
   const html = doc(invoice(), [item()], [], settings({ businessLogo: null }));
-  assert.doesNotMatch(html, /class="logo"/);
+  assert.match(html, new RegExp(`<img class="logo" style="[^"]*" src="${BRAND_LOGO_PATH}"`));
+  assert.doesNotMatch(html, /businessLogo/);
+});
+
+test("invoice print: a blocked logo URL degrades to the bundled mark, not to a bare header", () => {
+  const html = doc(invoice(), [item()], [], settings({ businessLogo: "javascript:alert(1)" }));
+  assert.doesNotMatch(html, /javascript:/);
+  assert.match(html, new RegExp(`src="${BRAND_LOGO_PATH}"`));
+});
+
+test("invoice print: bounds the logo and preserves its aspect ratio", () => {
+  const html = doc(invoice(), [item()], [], settings({ businessLogo: null }));
+  assert.match(html, /max-width:28mm;max-height:18mm/);
+  assert.match(html, /width: auto; height: auto/);
+  assert.match(html, /object-fit: contain/);
+  assert.doesNotMatch(html, /\.logo \{ width: \d/);
+});
+
+test("invoice print: shrinks the logo on the narrower thermal roll", () => {
+  const html = doc(invoice(), [item()], [], settings({ businessLogo: null, printFormat: "Thermal" }));
+  assert.match(html, /max-width:16mm;max-height:10mm/);
+});
+
+test("invoice print: reports a failed logo load without breaking the document", () => {
+  const html = doc(invoice(), [item()], [], settings({ businessLogo: null }));
+  assert.match(html, /onerror="this\.hidden=true;this\.nextElementSibling\.hidden=false"/);
+  assert.match(html, /<span class="logo-fallback" hidden>Company logo unavailable<\/span>/);
+  assert.match(html, /\.logo-fallback\[hidden\] \{ display: none; \}/);
 });
 
 test("invoice print: uses object-fit so a logo is never stretched", () => {
   assert.match(doc(invoice(), [item()], [], settings({ businessLogo: "https://cdn.example/l.png" })), /object-fit: contain/);
-});
-
-test("invoice print: rejects a javascript: logo URL", () => {
-  const html = doc(invoice(), [item()], [], settings({ businessLogo: "javascript:alert(1)" }));
-  assert.doesNotMatch(html, /class="logo"/);
-  assert.doesNotMatch(html, /javascript:/);
 });
 
 test("safeMediaUrl allowlists http(s) and root-relative paths only", () => {
@@ -155,7 +188,7 @@ test("invoice print: uses the stored totals verbatim and never recomputes them",
   // finance.computeTotals stores `subtotal` as the POST-discount taxable base,
   // so it is printed as-is. A reconstructed gross (9000 + 500) would be a new
   // figure that reconciles to 9,255 against the stored 8,755 grand total.
-  assert.match(html, /Taxable Value<\/span><span>₹9,000\.00/);
+  assert.match(html, /Taxable Value<\/td><td>₹9,000\.00/);
   assert.match(html, /500\.00/);
   assert.match(html, /255\.00/);
   assert.match(html, /8,755\.00/);
@@ -178,6 +211,71 @@ test("money formats with Indian grouping and two decimals", () => {
   assert.equal(money(null), "₹0.00");
 });
 
+// --- Financial regression: the real SI-2026-1092 record ----------------------
+// Values captured from the live `invoices` row. These pin the authoritative
+// stored columns so a layout change can never silently alter a printed figure.
+test("invoice print: SI-2026-1092 prints the exact stored financial figures", () => {
+  const html = doc(
+    invoice({
+      invoice_number: "SI-2026-1092",
+      invoice_date: "2026-09-27",
+      status: "Unpaid",
+      payment_status: "Unpaid",
+      customer_name: "UAT Accounting Customer 10D",
+      subtotal: 6560.0,
+      discount: 0,
+      gst_amount: 196.8,
+      round_off: 0.2,
+      grand_total: 6757.0,
+      amount_paid: 2894.0,
+      outstanding_balance: 3863.0,
+    }),
+    [
+      item({ sku: "TEST-001", name: "Test Product", unit_price: 2810, line_total: 2810, image_src: null }),
+      item({ sku: "0007", name: "nantha", unit_price: 3750, line_total: 3750, image_src: "https://cdn.shopify.com/s/files/1/0752/9840/6469/files/3.png?v=1790057828" }),
+    ],
+    [payment()],
+    settings({ businessName: "Opal Line Jewelry Pvt Ltd" }),
+  );
+
+  assert.match(html, /Taxable Value<\/td><td>₹6,560\.00/);
+  assert.match(html, /<td>GST<\/td><td>₹196\.80/);
+  assert.match(html, /<td>Round Off<\/td><td>₹0\.20/);
+  assert.match(html, /Grand Total<\/td><td>₹6,757\.00/);
+  assert.match(html, /Amount Paid<\/td><td>₹2,894\.00/);
+  assert.match(html, /Outstanding<\/td><td>₹3,863\.00/);
+
+  assert.doesNotMatch(html, /<td>Discount<\/td>/);
+
+  assert.match(html, /PAY-2026-1096/);
+  assert.match(html, /<td>UPI<\/td>/);
+  assert.match(html, /₹2,894\.00/);
+
+  // Each line keeps its own image; TEST-001 has none in the database.
+  assert.doesNotMatch(html, /<img class="thumb" src="[^"]*TEST-001/);
+  assert.match(html, /<img class="thumb" src="https:\/\/cdn\.shopify\.com\/s\/files\/1\/0752\/9840\/6469\/files\/3\.png\?v=1790057828&amp;width=200"/);
+});
+
+test("invoice print: totals are never derived from the line items or payments", () => {
+  // Deliberately inconsistent inputs: the stored columns must still win.
+  const html = doc(
+    invoice({ subtotal: 100, grand_total: 200, gst_amount: 3, round_off: 0.2, amount_paid: 50, outstanding_balance: 150 }),
+    [item({ unit_price: 999999, line_total: 999999 })],
+    [payment({ amount: 777777 })],
+    settings(),
+  );
+  assert.match(html, /Taxable Value<\/td><td>₹100\.00/);
+  assert.match(html, /Grand Total<\/td><td>₹200\.00/);
+  assert.match(html, /Amount Paid<\/td><td>₹50\.00/);
+  assert.match(html, /Outstanding<\/td><td>₹150\.00/);
+  // The line price and the payment amount may legitimately appear in their own
+  // tables, but neither may leak into the totals block.
+  const totalsBlock = html.match(/<table class="totals">[\s\S]*?<\/table>/)?.[0] ?? "";
+  assert.notEqual(totalsBlock, "");
+  assert.doesNotMatch(totalsBlock, /9,99,999\.00/);
+  assert.doesNotMatch(totalsBlock, /7,77,777\.00/);
+});
+
 // --- Product images --------------------------------------------------------
 test("invoice print: renders the thumbnail for a line that has an image", () => {
   const html = doc(invoice(), [item({ image_src: "https://cdn.example/p1.jpg" })]);
@@ -197,9 +295,115 @@ test("invoice print: drops a thumbnail whose URL is not an allowed scheme", () =
   assert.match(html, /Silver Bangle/);
 });
 
-test("invoice print: a broken image removes itself instead of leaving a broken icon", () => {
+test("invoice print: a broken image swaps to the neutral tile instead of leaving a broken icon", () => {
   const html = doc(invoice(), [item({ image_src: "https://cdn.example/gone.jpg" })]);
-  assert.match(html, /onerror="this\.remove\(\)"/);
+  assert.match(html, /onerror="this\.hidden=true;this\.nextElementSibling\.hidden=false"/);
+  // The fallback tile ships alongside the img and starts hidden, so it only
+  // appears if the image actually fails.
+  assert.match(html, /<span class="thumb-empty" hidden aria-hidden="true">&#8212;<\/span>/);
+  assert.match(html, /\.thumb-empty\[hidden\] \{ display: none; \}/);
+});
+
+// --- Layout regression: payments and totals must never overlap ---------------
+test("invoice print: payments and totals are separate stacked sections, not flex siblings", () => {
+  const html = doc(invoice(), [item()], [payment()], settings());
+  // The old markup put both in one `display:flex` row, where the 6-column
+  // payments table overflowed its flex child and painted over the totals.
+  assert.doesNotMatch(html, /class="summary"/);
+  assert.doesNotMatch(html, /\.summary\b/);
+  assert.doesNotMatch(html, /class="summary-left"/);
+  assert.match(html, /<div class="block">\s*<div class="block-label">Payments<\/div>/);
+  assert.match(html, /<div class="block totals-block block-keep">\s*<div class="block-label">Totals<\/div>/);
+  assert.match(html, /\.totals-block \{ width: 84mm; margin-left: auto; \}/);
+  assert.doesNotMatch(html, /<\/table>\s*\$\{totals\}|<\/table>\s*<table class="totals"/);
+});
+
+test("invoice print: the totals block is marked to avoid being split across pages", () => {
+  assert.match(doc(), /class="block totals-block block-keep"/);
+  assert.match(doc(), /\.block-keep \{ break-inside: avoid; page-break-inside: avoid; \}/);
+});
+
+test("invoice print: payment and item tables use fixed layout with explicit column widths", () => {
+  const html = doc(invoice(), [item()], [payment()], settings());
+  assert.match(html, /table\.payments \{[^}]*table-layout: fixed/);
+  assert.match(html, /table\.items \{[^}]*table-layout: fixed/);
+  assert.match(
+    html,
+    /<colgroup><col style="width:16%"\/><col style="width:12%"\/><col style="width:12%"\/><col style="width:32%"\/><col style="width:14%"\/><col style="width:14%"\/><\/colgroup>/,
+  );
+});
+
+test("invoice print: a very long payment reference is wrapped, not allowed to widen the column", () => {
+  const long = "UPI/2026/09/27/12345678901234567890/AVAILABLE-BALANCE-ADJUSTMENT-REF";
+  const html = doc(invoice(), [item()], [payment({ reference: long })], settings());
+  assert.match(html, new RegExp(long.replace(/[/.]/g, "\\$&")));
+  assert.match(html, /table\.payments td \{[^}]*overflow-wrap: anywhere/);
+  assert.match(html, /table\.payments td \{[^}]*word-break: break-word/);
+  assert.match(html, /table\.items td \{[^}]*overflow-wrap: anywhere/);
+});
+
+test("invoice print: currency columns stay right-aligned and never wrap", () => {
+  const html = doc(invoice(), [item()], [payment()], settings());
+  assert.match(html, /th\.num, td\.num \{ text-align: right; white-space: nowrap; \}/);
+  assert.match(html, /table\.totals td:last-child \{ text-align: right; white-space: nowrap; \}/);
+});
+
+test("invoice print: table headers repeat and rows never split across a page break", () => {
+  const html = doc(invoice(), [item()], [payment()], settings());
+  assert.match(html, /table\.payments thead \{ display: table-header-group; \}/);
+  assert.match(html, /table\.items thead \{ display: table-header-group; \}/);
+  assert.match(html, /table\.payments tr \{ break-inside: avoid; page-break-inside: avoid; \}/);
+  assert.match(html, /table\.items tr \{ break-inside: avoid; page-break-inside: avoid; \}/);
+  assert.match(html, /table\.payments thead \{ display: table-header-group; \}[\s\S]*?thead/);
+});
+
+test("invoice print: a long invoice is not height-capped, so it can flow onto more pages", () => {
+  const html = doc(invoice(), Array.from({ length: 60 }, (_, n) => item({ name: `Line ${n}` })), [], settings());
+  assert.match(html, /<tbody>[\s\S]*Line 59[\s\S]*<\/tbody>/);
+  assert.doesNotMatch(html, /overflow: hidden/);
+  assert.doesNotMatch(html, /height: 100vh/);
+  assert.doesNotMatch(html, /position: fixed/);
+});
+
+test("invoice print: every line keeps its own distinct image, never a shared one", () => {
+  const html = doc(
+    invoice(),
+    [
+      item({ name: "A", image_src: "https://cdn.example/a.png" }),
+      item({ name: "B", image_src: "https://cdn.example/b.png" }),
+      item({ name: "C", image_src: null }),
+    ],
+    [],
+    settings(),
+  );
+  assert.match(html, /<img class="thumb" src="https:\/\/cdn\.example\/a\.png"/);
+  assert.match(html, /<img class="thumb" src="https:\/\/cdn\.example\/b\.png"/);
+  assert.equal((html.match(/<img class="thumb"/g) || []).length, 2);
+  assert.equal((html.match(/<span class="thumb-empty" aria-hidden="true">/g) || []).length, 1);
+});
+
+test("invoice print: a line with no image shows a clean neutral tile, not an empty broken box", () => {
+  const html = doc(invoice(), [item({ image_src: null })], [], settings());
+  assert.doesNotMatch(html, /<img class="thumb"/);
+  assert.match(html, /<span class="thumb-empty" aria-hidden="true">&#8212;<\/span>/);
+  assert.match(html, /\.thumb-empty \{[^}]*border: 1px dashed/);
+  assert.match(html, /\.thumb \{[^}]*width: 10mm; height: 10mm; object-fit: cover/);
+});
+
+test("invoice print: thumbnails keep a consistent fixed size across all lines", () => {
+  const html = doc(invoice(), [item({ image_src: "https://cdn.example/a.png" }), item({ image_src: "https://cdn.example/b.png" })], [], settings());
+  const cells = html.match(/<td class="thumb-cell">/g) || [];
+  assert.equal(cells.length, 2);
+  assert.equal((html.match(/\.thumb \{/g) || []).length, 1);
+  assert.equal((html.match(/\.thumb-empty \{/g) || []).length, 1);
+});
+
+test("invoice print: A4 is the default page size and print CSS is scoped to the document", () => {
+  const html = doc(invoice(), [item()], [payment()], settings());
+  assert.match(html, /@page \{ size: A4; margin: 12mm; \}/);
+  assert.match(html, /@media print \{[^}]*\.doc \{ max-width: none; \}/);
+  assert.doesNotMatch(html, /<nav|<aside|<button|<form/);
+  assert.doesNotMatch(html, /backdrop-filter/);
 });
 
 test("invoice print: preserves aspect ratio on thumbnails via object-fit", () => {
@@ -319,4 +523,31 @@ test("invoice print: uses the configured terms and omits the terms block when em
   const html = doc(invoice(), [item()], [], settings({ invoiceTerms: null }));
   assert.doesNotMatch(html, /Goods once sold/);
   assert.match(html, /class="terms"/);
+});
+
+test("invoice print: asks the Shopify CDN for a print-sized thumbnail", () => {
+  const html = doc(invoice(), [item({
+    image_src: "https://cdn.shopify.com/s/files/1/0752/9840/6469/files/3.png?v=1790057828",
+  })]);
+  assert.match(html, /src="https:\/\/cdn\.shopify\.com\/s\/files\/1\/0752\/9840\/6469\/files\/3\.png\?v=1790057828&amp;width=200"/);
+});
+
+test("invoice print: never appends a transform to a host outside the allowlist", () => {
+  for (const host of [
+    "https://images.example.com/a/big-original.png",
+    "https://cdn.example.com/photo.jpg",
+    "https://notcdn.shopify.com.evil.test/x.png",
+  ]) {
+    const html = doc(invoice(), [item({ image_src: host })]);
+    assert.doesNotMatch(html, /width=200/, `must not resize an unverified host: ${host}`);
+    assert.ok(html.includes(host), `the original URL must be preserved: ${host}`);
+  }
+});
+
+test("invoice print: does not override an explicit width already on the URL", () => {
+  const html = doc(invoice(), [item({
+    image_src: "https://cdn.shopify.com/s/files/1/x/y.png?width=50",
+  })]);
+  assert.ok(!/width=200/.test(html));
+  assert.ok(html.includes("width=50"));
 });

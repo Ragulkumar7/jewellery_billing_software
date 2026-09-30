@@ -302,6 +302,62 @@ describe('useInvoicePrint', () => {
     expect(win.print).not.toHaveBeenCalled();
   });
 
+  it('waits for the company logo before printing', async () => {
+    localStorage.setItem(TOKEN_KEY, 'tok-123');
+    const logoDoc = '<!doctype html><html><body><img class="logo" src="/brand/WTG.webp"/></body></html>';
+    vi.stubGlobal('fetch', mockFetch({ status: 200, body: logoDoc }));
+    const win = makePrintWindow();
+    const onLoad: Array<() => void> = [];
+    Object.defineProperty(win.document, 'images', {
+      value: [{
+        complete: false,
+        addEventListener: (t: string, fn: () => void) => { if (t === 'load') onLoad.push(fn); },
+        removeEventListener: () => {},
+      }],
+    });
+    vi.spyOn(window, 'open').mockReturnValue(win as unknown as Window);
+
+    render(<Harness />);
+    await act(async () => { screen.getByText('print').click(); });
+
+    expect(win.print).not.toHaveBeenCalled();
+    await act(async () => { onLoad[0](); });
+    expect(win.print).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes the print window on the teardown timer when afterprint never fires', async () => {
+    vi.useFakeTimers();
+    try {
+      localStorage.setItem(TOKEN_KEY, 'tok-123');
+      vi.stubGlobal('fetch', mockFetch({ status: 200, body: DOC_HTML }));
+
+      render(<Harness />);
+      await act(async () => { screen.getByText('print').click(); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+      expect(printWindow.print).toHaveBeenCalledTimes(1);
+      expect(printWindow.close).not.toHaveBeenCalled();
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      expect(printWindow.close).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('closes an open print window if the view unmounts mid-print', async () => {
+    localStorage.setItem(TOKEN_KEY, 'tok-123');
+    vi.stubGlobal('fetch', mockFetch({ status: 200, body: DOC_HTML }));
+
+    const { unmount } = render(<Harness />);
+    await act(async () => { screen.getByText('print').click(); });
+    await waitFor(() => expect(printWindow.print).toHaveBeenCalledTimes(1));
+    expect(printWindow.close).not.toHaveBeenCalled();
+
+    unmount();
+    expect(printWindow.close).toHaveBeenCalled();
+  });
+
   it('clears the error so the operator can retry after a failure', async () => {
     localStorage.setItem(TOKEN_KEY, 'tok-123');
     vi.stubGlobal('fetch', mockFetch({ status: 500, body: JSON.stringify({ message: 'boom' }) }));

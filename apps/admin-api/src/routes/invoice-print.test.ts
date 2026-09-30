@@ -72,6 +72,37 @@ test("invoice print route: projects every field the renderer reads", () => {
   }
 });
 
+test("invoice print route: resolves each line's image from that line's own product", () => {
+  const selection = salesSource.slice(
+    salesSource.indexOf("coalesce((select pm.thumb_url"),
+    salesSource.indexOf("from invoice_items it where it.invoice_id = $1"),
+  );
+  assert.notEqual(selection, "", "the print route must still select a line image");
+
+  assert.match(selection, /select pm\.thumb_url from product_media pm where pm\.product_id = it\.product_id and pm\.thumb_url is not null order by pm\.position limit 1/);
+  assert.match(selection, /select pm\.src from product_media pm where pm\.product_id = it\.product_id order by pm\.position limit 1/);
+  assert.match(selection, /select p\.image_url from products p where p\.id = it\.product_id/);
+  assert.match(selection, /\) as image_src/);
+
+  const thumbAt = selection.indexOf("pm.thumb_url");
+  const srcAt = selection.indexOf("pm.src");
+  const productAt = selection.indexOf("p.image_url");
+  assert.ok(thumbAt < srcAt, "the thumbnail must be preferred over the full-size source");
+  assert.ok(srcAt < productAt, "media must be preferred over the legacy product image");
+
+  assert.doesNotMatch(selection, /i\.product_id/, "a line image must never be bound to the invoice");
+});
+
+// A separate query per line would make a 40-line invoice 40 round trips.
+test("invoice print route: fetches every line image in a single joined query", () => {
+  const printRoute = salesSource.slice(salesSource.indexOf(PRINT_ROUTE));
+  const itemsQuery = printRoute.slice(printRoute.indexOf("const itemsResult"));
+  const upToPayments = itemsQuery.slice(0, itemsQuery.indexOf("const paymentsResult"));
+
+  assert.equal((upToPayments.match(/await pool\.query\(/g) || []).length, 1);
+  assert.doesNotMatch(upToPayments, /for\s*\(\s*const\s+\w+\s+of\s+items/);
+});
+
 // Behavioural checks of the exact guard chain the print route mounts.
 test("invoice print guards: an unauthenticated request is rejected with 401", async () => {
   const req = { header: () => undefined } as unknown as AuthenticatedRequest;

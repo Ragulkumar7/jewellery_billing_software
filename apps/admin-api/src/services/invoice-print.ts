@@ -16,11 +16,26 @@
  *   * Company identity comes from the `settings` table (single existing
  *     company-settings system). Nothing is hardcoded: if business_name is
  *     unconfigured the header renders without a name rather than inventing
- *     one, and if business_logo is null no <img> is emitted at all.
+ *     one. The header LOGO is the single deliberate exception to "nothing is
+ *     hardcoded": a configured `business_logo` wins, and when it is null the
+ *     renderer falls back to the bundled static mark in
+ *     `apps/billing-web/public/brand/WTG.webp` (see BRAND_LOGO_PATH). That
+ *     fallback writes nothing to the database and adds no upload path.
  *   * Product thumbnails come from product_media position 0 (the
  *     authoritative media source), falling back to products.image_url, and
  *     only for the exact invoice line's product_id.
  */
+
+/**
+ * Bundled brand mark, shipped as a static public asset of the billing web app
+ * (Vite copies `public/` verbatim into the build output).
+ *
+ * ROOT-RELATIVE ON PURPOSE: the print document is fetched from the API as text
+ * and written into a popup that lives on the billing-web origin, so a
+ * root-relative path resolves against the origin that actually serves this
+ * file — not against the API host.
+ */
+export const BRAND_LOGO_PATH = "/brand/WTG.webp";
 
 const HTML_ESCAPES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 
@@ -138,6 +153,21 @@ export function safeMediaUrl(raw: unknown): string | null {
   return null;
 }
 
+// A 10mm printed thumbnail must not embed the full original bitmap: doing so
+// printed a 2-line invoice to an 11MB PDF. The hostname allowlist is a safety
+// boundary — never append a transform to a host that has not been verified.
+function printSizedThumb(url: string): string {
+  try {
+    const parsed = new URL(url);
+    if (parsed.hostname !== "cdn.shopify.com") return url;
+    if (parsed.searchParams.has("width")) return url;
+    parsed.searchParams.set("width", "200");
+    return parsed.toString();
+  } catch {
+    return url;
+  }
+}
+
 function lineItems(items: PrintItem[]): string {
   if (items.length === 0) {
     return '<tr><td colspan="8" class="empty">This invoice has no line items.</td></tr>';
@@ -146,8 +176,8 @@ function lineItems(items: PrintItem[]): string {
     .map((item) => {
       const src = safeMediaUrl(item.image_src);
       const thumb = src
-        ? `<img class="thumb" src="${esc(src)}" alt="" onerror="this.remove()"/>`
-        : '<span class="thumb thumb-empty" aria-hidden="true"></span>';
+        ? `<img class="thumb" src="${esc(printSizedThumb(src))}" alt="" onerror="this.hidden=true;this.nextElementSibling.hidden=false"/><span class="thumb-empty" hidden aria-hidden="true">&#8212;</span>`
+        : '<span class="thumb-empty" aria-hidden="true">&#8212;</span>';
       return (
         "<tr>" +
         `<td class="thumb-cell">${thumb}</td>` +
@@ -185,6 +215,14 @@ function paymentRows(payments: PrintPayment[], dateFormat: string): string {
     .join("");
 }
 
+function logoBounds(printFormat: string): string {
+  // The mark is a 1599x866 landscape bitmap (~1.85:1), so only one of the two
+  // bounds ever binds. object-fit: contain then keeps that ratio intact — the
+  // logo can never be stretched by a mismatched box. The thermal roll is far
+  // narrower than A4, so it gets a smaller bound and cannot dominate the slip.
+  return printFormat === "Thermal" ? "max-width:16mm;max-height:10mm" : "max-width:28mm;max-height:18mm";
+}
+
 /** Builds the complete, standalone, A4 print document. Pure: rows in, HTML out. */
 export function renderInvoiceDocument(
   invoice: PrintInvoice,
@@ -192,14 +230,16 @@ export function renderInvoiceDocument(
   payments: PrintPayment[],
   settings: PrintSettings,
 ): string {
-  const logo = safeMediaUrl(settings.businessLogo);
+  const logo = safeMediaUrl(settings.businessLogo) ?? BRAND_LOGO_PATH;
+  const logoStyle = logoBounds(settings.printFormat);
   const invoiceDate = formatInvoiceDate(invoice.invoice_date, settings.dateFormat);
   const shipping = invoice.shipping_address;
   const gstNumber = settings.businessGstNumber;
 
   const companyBlock =
     `<div class="company">` +
-    (logo ? `<img class="logo" src="${esc(logo)}" alt="" onerror="this.remove()"/>` : "") +
+    `<img class="logo" style="${esc(logoStyle)}" src="${esc(logo)}" alt="Company logo" onerror="this.hidden=true;this.nextElementSibling.hidden=false"/>` +
+    `<span class="logo-fallback" hidden>Company logo unavailable</span>` +
     `<div class="company-text">` +
     (settings.businessName ? `<div class="company-name">${esc(settings.businessName)}</div>` : "") +
     (settings.businessAddress ? `<div class="line">${esc(settings.businessAddress)}</div>` : "") +
@@ -235,19 +275,19 @@ export function renderInvoiceDocument(
   const outstanding = Number(invoice.outstanding_balance) || 0;
 
   const totals =
-    `<div class="totals">` +
-    `<div class="total-row"><span>Taxable Value</span><span>${esc(money(invoice.subtotal))}</span></div>` +
+    `<table class="totals">` +
+    `<tr><td>Taxable Value</td><td>${esc(money(invoice.subtotal))}</td></tr>` +
     (storedDiscount > 0
-      ? `<div class="total-row"><span>Discount</span><span>−${esc(money(storedDiscount))}</span></div>`
+      ? `<tr><td>Discount</td><td>−${esc(money(storedDiscount))}</td></tr>`
       : "") +
-    `<div class="total-row"><span>GST</span><span>${esc(money(invoice.gst_amount))}</span></div>` +
+    `<tr><td>GST</td><td>${esc(money(invoice.gst_amount))}</td></tr>` +
     (Number(invoice.round_off) !== 0
-      ? `<div class="total-row"><span>Round Off</span><span>${esc(money(invoice.round_off))}</span></div>`
+      ? `<tr><td>Round Off</td><td>${esc(money(invoice.round_off))}</td></tr>`
       : "") +
-    `<div class="total-row grand"><span>Grand Total</span><span>${esc(money(invoice.grand_total))}</span></div>` +
-    `<div class="total-row"><span>Amount Paid</span><span>${esc(money(invoice.amount_paid))}</span></div>` +
-    `<div class="total-row due"><span>Outstanding</span><span>${esc(money(invoice.outstanding_balance))}</span></div>` +
-    `</div>`;
+    `<tr class="grand"><td>Grand Total</td><td>${esc(money(invoice.grand_total))}</td></tr>` +
+    `<tr><td>Amount Paid</td><td>${esc(money(invoice.amount_paid))}</td></tr>` +
+    `<tr class="due"><td>Outstanding</td><td>${esc(money(invoice.outstanding_balance))}</td></tr>` +
+    `</table>`;
 
   const settlementNote = outstanding > 0 ? "Payment outstanding." : "Paid in full.";
 
@@ -264,7 +304,9 @@ export function renderInvoiceDocument(
   .doc { max-width: 190mm; margin: 0 auto; }
   .header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12mm; border-bottom: 2px solid #111827; padding-bottom: 4mm; }
   .company { display: flex; align-items: center; gap: 4mm; min-width: 0; }
-  .logo { width: 26mm; height: 26mm; object-fit: contain; object-position: left center; flex: none; }
+  .logo { max-width: 28mm; max-height: 18mm; width: auto; height: auto; object-fit: contain; object-position: left center; flex: none; }
+  .logo-fallback { font-size: 9px; font-style: italic; color: #9ca3af; }
+  .logo-fallback[hidden] { display: none; }
   .company-text { min-width: 0; }
   .company-name { font-size: 15px; font-weight: bold; letter-spacing: .01em; }
   .line { font-size: 10px; color: #374151; }
@@ -277,31 +319,38 @@ export function renderInvoiceDocument(
   .party { min-width: 0; }
   .party-label { font-size: 9px; letter-spacing: .12em; text-transform: uppercase; color: #6b7280; font-weight: bold; }
   .party-name { font-weight: bold; font-size: 12px; margin: 1mm 0; }
-  table.items { width: 100%; border-collapse: collapse; }
+  table.items { width: 100%; table-layout: fixed; border-collapse: collapse; }
   table.items thead { display: table-header-group; }
   table.items tr { break-inside: avoid; page-break-inside: avoid; }
   table.items th { background: #f3f4f6; text-align: left; font-size: 9px; letter-spacing: .06em; text-transform: uppercase; color: #374151; padding: 2mm; border-bottom: 1px solid #d1d5db; }
-  table.items td { padding: 2mm; border-bottom: 1px solid #f3f4f6; vertical-align: middle; }
+  table.items td { padding: 2mm; border-bottom: 1px solid #f3f4f6; vertical-align: middle; overflow-wrap: anywhere; }
   th.num, td.num { text-align: right; white-space: nowrap; }
-  .thumb-cell { width: 12mm; padding-right: 0 !important; }
+  .thumb-cell { width: 14mm; padding-right: 1.5mm !important; }
   .thumb { display: block; width: 10mm; height: 10mm; object-fit: cover; border: 1px solid #e5e7eb; border-radius: 1mm; }
-  .thumb-empty { background: #f9fafb; }
+  .thumb-empty { display: flex; align-items: center; justify-content: center; width: 10mm; height: 10mm; border: 1px dashed #e5e7eb; border-radius: 1mm; background: #fafafa; color: #d1d5db; font-size: 9px; line-height: 1; }
+  .thumb-empty[hidden] { display: none; }
   .desc { font-weight: bold; }
   .desc .sub { display: block; font-weight: normal; font-size: 9px; color: #6b7280; }
   td.empty { color: #6b7280; font-style: italic; text-align: center; padding: 4mm; }
-  .summary { display: flex; justify-content: space-between; align-items: flex-start; gap: 8mm; margin-top: 4mm; }
-  .summary-left { min-width: 0; flex: 1; }
-  .totals { width: 78mm; flex: none; }
-  .total-row { display: flex; justify-content: space-between; font-size: 11px; padding: 1.2mm 0; }
-  .total-row.grand { border-top: 2px solid #111827; margin-top: 1mm; padding-top: 2mm; font-size: 14px; font-weight: bold; }
-  .total-row.due { font-weight: bold; }
-  table.payments { width: 100%; border-collapse: collapse; margin-top: 3mm; }
+  .block { margin-top: 5mm; }
+  .block-label { font-size: 9px; letter-spacing: .12em; text-transform: uppercase; color: #6b7280; font-weight: bold; margin-bottom: 1.5mm; }
+  .block-keep { break-inside: avoid; page-break-inside: avoid; }
+  table.payments { width: 100%; table-layout: fixed; border-collapse: collapse; }
+  table.payments thead { display: table-header-group; }
+  table.payments tr { break-inside: avoid; page-break-inside: avoid; }
   table.payments th { background: #f3f4f6; text-align: left; font-size: 9px; letter-spacing: .06em; text-transform: uppercase; padding: 1.5mm; border-bottom: 1px solid #d1d5db; }
-  table.payments td { padding: 1.5mm; border-bottom: 1px solid #f3f4f6; font-size: 10px; }
+  table.payments td { padding: 1.5mm; border-bottom: 1px solid #f3f4f6; font-size: 10px; overflow-wrap: anywhere; word-break: break-word; }
+  .totals-block { width: 84mm; margin-left: auto; }
+  table.totals { width: 100%; border-collapse: collapse; }
+  table.totals tr { break-inside: avoid; page-break-inside: avoid; }
+  table.totals td { padding: 1.2mm 0; font-size: 11px; }
+  table.totals td:last-child { text-align: right; white-space: nowrap; }
+  table.totals tr.grand td { border-top: 2px solid #111827; padding-top: 2mm; font-size: 14px; font-weight: bold; }
+  table.totals tr.due td { font-weight: bold; }
   .notes { margin-top: 4mm; font-size: 10px; }
   .notes-label { font-weight: bold; }
   .terms { margin-top: 4mm; border-top: 1px solid #e5e7eb; padding-top: 2mm; font-size: 9px; color: #6b7280; }
-  @media print { .doc { max-width: none; } }
+  @media print { .doc { max-width: none; } .block { margin-top: 4mm; } }
 </style>
 </head>
 <body>
@@ -309,17 +358,21 @@ export function renderInvoiceDocument(
   <div class="header">${companyBlock}${meta}</div>
   <div class="parties">${billTo}<div></div></div>
   <table class="items">
+    <colgroup><col style="width:14mm"/><col/><col style="width:8%"/><col style="width:11%"/><col style="width:6%"/><col style="width:13%"/><col style="width:14%"/><col style="width:8%"/></colgroup>
     <thead><tr><th class="thumb-cell"></th><th>Item</th><th class="num">Purity</th><th class="num">Net Wt</th><th class="num">Qty</th><th class="num">Unit Price</th><th class="num">Line Total</th><th class="num">GST</th></tr></thead>
     <tbody>${lineItems(items)}</tbody>
   </table>
-  <div class="summary">
-    <div class="summary-left">
-      <table class="payments">
-        <thead><tr><th>Payment</th><th class="num">Date</th><th>Method</th><th>Reference</th><th>Status</th><th class="num">Amount</th></tr></thead>
-        <tbody>${paymentRows(payments, settings.dateFormat)}</tbody>
-      </table>
-      ${invoice.notes ? `<div class="notes"><span class="notes-label">Notes:</span> ${esc(invoice.notes)}</div>` : ""}
-    </div>
+  <div class="block">
+    <div class="block-label">Payments</div>
+    <table class="payments">
+      <colgroup><col style="width:16%"/><col style="width:12%"/><col style="width:12%"/><col style="width:32%"/><col style="width:14%"/><col style="width:14%"/></colgroup>
+      <thead><tr><th>Payment</th><th class="num">Date</th><th>Method</th><th>Reference</th><th>Status</th><th class="num">Amount</th></tr></thead>
+      <tbody>${paymentRows(payments, settings.dateFormat)}</tbody>
+    </table>
+  </div>
+  ${invoice.notes ? `<div class="notes"><span class="notes-label">Notes:</span> ${esc(invoice.notes)}</div>` : ""}
+  <div class="block totals-block block-keep">
+    <div class="block-label">Totals</div>
     ${totals}
   </div>
   <div class="terms">${esc(settlementNote)}${settings.invoiceTerms ? ` ${esc(settings.invoiceTerms)}` : ""}</div>
