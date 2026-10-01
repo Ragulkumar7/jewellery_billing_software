@@ -63,7 +63,7 @@ const confirmSchema = z.object({ amountPaid: z.number().nonnegative().default(0)
 const paymentSchema = z.object({ amount: z.number().positive(), method: z.string().min(1).default("Cash"), notes: z.string().max(500).optional() });
 const cancelSchema = z.object({ reason: z.string().min(1).max(1000) });
 const overrideSchema = z.object({ lineId: z.string().uuid(), unitPrice: z.number().nonnegative(), reason: z.string().min(1).max(500) });
-const orderStatusSchema = z.object({ action: z.enum(["Confirm", "Cancel"]), reason: z.string().max(1000).optional() });
+export const orderStatusSchema = z.object({ action: z.enum(["Confirm", "Cancel"]), reason: z.string().max(1000).optional().nullable() });
 
 export const salesRouter: RouterType = Router();
 
