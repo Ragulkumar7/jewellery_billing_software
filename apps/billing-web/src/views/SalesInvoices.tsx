@@ -50,7 +50,7 @@ type InvoiceDetailData = { invoice: SalesInvoice; items: InvoiceItemRow[]; payme
 type InvoiceItemRow = { id: string; product_id: string | null; sku: string | null; name: string; purity: string | null; gross_weight: number; net_weight: number; stone_weight: number; silver_rate: number; making_charge: number; stone_charge: number; other_charge: number; gst_rate: number; quantity: number; unit_price: number; line_total: number };
 type RazorpayOrderData = { keyId: string; orderId: string; amountPaise: number; currency?: string; invoiceNumber?: string };
 
-export default function SalesInvoices({ permissions, onNavigate }: { permissions: Permissions; onNavigate: (v: string) => void }) {
+export default function SalesInvoices({ permissions, onNavigate, from, to }: { permissions: Permissions; onNavigate: (v: string) => void; from: string; to: string }) {
   const [view, setView] = useState<'list' | 'create' | 'detail'>('list');
   const [autoPayRzp, setAutoPayRzp] = useState(false);
   const [invoices, setInvoices] = useState<SalesInvoice[]>([]);
@@ -71,6 +71,8 @@ export default function SalesInvoices({ permissions, onNavigate }: { permissions
       if (statusFilter !== 'All') params.set('status', statusFilter);
       if (sourceFilter !== 'All') params.set('source', sourceFilter);
       if (paymentFilter !== 'All') params.set('payment', paymentFilter);
+      if (from) params.set('from', from);
+      if (to) params.set('to', to);
       if (offset) params.set('offset', String(offset));
       const data = await api<SalesInvoice[]>(`/api/invoices?${params.toString()}`);
       if (offset) setInvoices((prev) => [...prev, ...data]); else setInvoices(data);
@@ -78,10 +80,11 @@ export default function SalesInvoices({ permissions, onNavigate }: { permissions
     } catch { setInvoices([]); }
   }
 
-  useEffect(() => { load(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [statusFilter, sourceFilter, paymentFilter, search]);
+  useEffect(() => { load(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [statusFilter, sourceFilter, paymentFilter, search, from, to]);
 
   const stats = useMemo(() => {
-    const today = new Date().toISOString().slice(0, 10);
+    const now = new Date();
+    const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
     const month = today.slice(0, 7);
     const todaySales = invoices.filter((i) => i.invoice_date === today).reduce((s, i) => s + i.grand_total, 0);
     const monthSales = invoices.filter((i) => i.invoice_date?.startsWith(month)).reduce((s, i) => s + i.grand_total, 0);

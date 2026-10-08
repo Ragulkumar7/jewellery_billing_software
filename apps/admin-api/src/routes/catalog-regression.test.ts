@@ -232,3 +232,31 @@ test('B8 guard: GET /api/sales/held-bills clamps ?limit at 500 with default 200'
   assert.match(heldBillsBlock, /limit \$\$\{params\.length\}/);
   assert.match(heldBillsBlock, /hb\.status = \$\$\{params\.length - 1\}/);
 });
+
+// ---------------------------------------------------------------------------
+// Batch 16: the header date range reaches SQL validated (400 on malformed or
+// inverted ranges instead of a PG cast 500) and invoice_date serialises as
+// plain YYYY-MM-DD so the UI never sees a timezone-shifted ISO datetime.
+// ---------------------------------------------------------------------------
+function invoicesRouteBlock(): string {
+  const start = catalogSource.indexOf('catalogRouter.get("/api/invoices"');
+  assert.ok(start >= 0, 'the invoices list route should exist');
+  const block = catalogSource.slice(start, catalogSource.indexOf('catalogRouter.', start + 1));
+  assert.ok(block.length > 0, 'the invoices list route block should be non-empty');
+  return block;
+}
+
+test('B16 guard: GET /api/invoices validates from/to and rejects inverted ranges with 400', () => {
+  const block = invoicesRouteBlock();
+  assert.match(block, /isValidDateParam\(from\)/);
+  assert.match(block, /isValidDateParam\(to\)/);
+  assert.match(block, /from > to/);
+  assert.match(block, /res\.status\(400\)\.json\(\{ success: false/);
+});
+
+test('B16 guard: GET /api/invoices keeps parameterised range conditions and YYYY-MM-DD wire format', () => {
+  const block = invoicesRouteBlock();
+  assert.match(block, /i\.invoice_date >= \$\$\{params\.length\}/);
+  assert.match(block, /i\.invoice_date <= \$\$\{params\.length\}/);
+  assert.match(block, /to_char\(i\.invoice_date,'YYYY-MM-DD'\) as invoice_date/);
+});

@@ -52,6 +52,16 @@ export function normalizeTags(tags: unknown): string[] {
   return out;
 }
 
+// A date-range query param must be a real YYYY-MM-DD calendar date. The
+// round-trip check rejects impossible dates like 2026-02-30 (JS rolls them
+// over instead of failing), so a malformed param gets a 400 rather than a PG
+// cast error surfacing as a 500.
+export function isValidDateParam(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
 export async function productHandleExists(
   db: { query: (text: string, params?: unknown[]) => Promise<{ rows: unknown[] }> },
   handle: string,
@@ -567,6 +577,9 @@ catalogRouter.get("/api/invoices", authenticate, requireScope("sales.invoice.vie
     const customerId = req.query.customerId ? String(req.query.customerId) : null;
     const from = req.query.from ? String(req.query.from) : null;
     const to = req.query.to ? String(req.query.to) : null;
+    if (from && !isValidDateParam(from)) return res.status(400).json({ success: false, message: "Invalid 'from' date; expected YYYY-MM-DD" });
+    if (to && !isValidDateParam(to)) return res.status(400).json({ success: false, message: "Invalid 'to' date; expected YYYY-MM-DD" });
+    if (from && to && from > to) return res.status(400).json({ success: false, message: "Invalid date range; 'from' must not be after 'to'" });
     const q = req.query.q ? String(req.query.q).trim() : null;
     const limit = Math.min(100, Math.max(1, Number(req.query.limit || 50)));
     const offset = Math.max(0, Number(req.query.offset || 0));
@@ -594,6 +607,7 @@ catalogRouter.get("/api/invoices", authenticate, requireScope("sales.invoice.vie
         i.gst_amount::float8 as gst_amount, i.round_off::float8 as round_off,
         i.grand_total::float8 as grand_total, i.amount_paid::float8 as amount_paid,
         i.outstanding_balance::float8 as outstanding_balance, i.silver_rate::float8 as silver_rate,
+        to_char(i.invoice_date,'YYYY-MM-DD') as invoice_date,
         (select count(*) from invoice_items ii where ii.invoice_id = i.id) as item_count,
         c.email, c.shopify_customer_id
       from invoices i left join customers c on c.id = i.customer_id${where}

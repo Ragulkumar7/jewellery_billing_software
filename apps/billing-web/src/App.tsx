@@ -216,7 +216,7 @@ function App() {
 
   function renderView() {
     switch (active) {
-      case 'Sales Invoices': return <SalesInvoices permissions={currentUser?.permissions || []} onNavigate={navigate} />;
+      case 'Sales Invoices': return <SalesInvoices permissions={currentUser?.permissions || []} onNavigate={navigate} from={range.from} to={range.to} />;
       case 'Sales Orders': return <SalesOrders permissions={currentUser?.permissions || []} />;
       case 'Customers': return <Customers permissions={currentUser?.permissions || []} />;
       case 'Returns': return <Returns permissions={currentUser?.permissions || []} />;

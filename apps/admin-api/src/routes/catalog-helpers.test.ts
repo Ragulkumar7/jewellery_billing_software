@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { slugifyHandle, normalizeTags, productHandleExists } from './catalog.js';
+import { slugifyHandle, normalizeTags, productHandleExists, isValidDateParam } from './catalog.js';
 
 // ---------------------------------------------------------------------------
 // slugifyHandle
@@ -72,4 +72,30 @@ test('productHandleExists excludes the current product on update', async () => {
   };
   await productHandleExists(db as never, 'gold-chain', 'prod-1');
   assert.equal(sawExcludeId, 'prod-1', 'the excludeId must be passed so self-handles are allowed on update');
+});
+
+// ---------------------------------------------------------------------------
+// isValidDateParam
+// ---------------------------------------------------------------------------
+test('isValidDateParam accepts real YYYY-MM-DD calendar dates', () => {
+  assert.equal(isValidDateParam('2026-10-08'), true);
+  assert.equal(isValidDateParam('2024-02-29'), true);
+  assert.equal(isValidDateParam('2026-01-01'), true);
+  assert.equal(isValidDateParam('2000-12-31'), true);
+});
+
+test('isValidDateParam rejects malformed strings', () => {
+  assert.equal(isValidDateParam(''), false);
+  assert.equal(isValidDateParam('abc'), false);
+  assert.equal(isValidDateParam('2026-10-9'), false);
+  assert.equal(isValidDateParam('2026-1-08'), false);
+  assert.equal(isValidDateParam('2026-10-08T00:00:00.000Z'), false);
+  assert.equal(isValidDateParam('08-10-2026'), false);
+});
+
+test('isValidDateParam rejects impossible calendar dates via round-trip', () => {
+  assert.equal(isValidDateParam('2026-02-30'), false);
+  assert.equal(isValidDateParam('2026-13-01'), false);
+  assert.equal(isValidDateParam('2026-00-10'), false);
+  assert.equal(isValidDateParam('2026-10-32'), false);
 });
