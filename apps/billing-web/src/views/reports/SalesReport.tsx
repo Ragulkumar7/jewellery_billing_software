@@ -76,7 +76,7 @@ export default function SalesReport({ permissions, onNavigate }: { permissions: 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => { load(); }, [fromDate, toDate, customerFilter, productFilter, categoryFilter, sourceFilter, statusFilter, salespersonFilter]);
   async function load() {
     setLoading(true);
     setError(null);
@@ -89,7 +89,6 @@ export default function SalesReport({ permissions, onNavigate }: { permissions: 
       if (categoryFilter) params.set('category', categoryFilter);
       if (sourceFilter !== 'All') params.set('source', sourceFilter);
       if (statusFilter !== 'All') params.set('invoiceStatus', statusFilter);
-      if (payMethod !== 'All') params.set('paymentStatus', payMethod);
       if (salespersonFilter) params.set('salesperson', salespersonFilter);
 
       const data = await api<SalesReportResponse>(`/api/reports/sales?${params.toString()}`);

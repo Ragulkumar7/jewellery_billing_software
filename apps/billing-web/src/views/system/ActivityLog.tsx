@@ -61,7 +61,7 @@ export default function ActivityLogView() {
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'Unable to load activity log'); }
   }
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => { load(); }, [module, action, status, from, to]);
   if (selected) return <ActivityDetail log={selected} onBack={() => setSelected(null)} />;
 
   const success = data.items.filter((log) => log.status === 'Success').length;

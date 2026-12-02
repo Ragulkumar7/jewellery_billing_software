@@ -33,7 +33,7 @@ export default function GstReport({ permissions }: { permissions: string[] }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => { load(); }, [fromDate, toDate]);
 
   async function load() {
     setLoading(true);

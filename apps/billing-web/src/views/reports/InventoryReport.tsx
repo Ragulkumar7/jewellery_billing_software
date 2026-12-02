@@ -66,7 +66,7 @@ export default function InventoryReport({ permissions, onNavigate }: { permissio
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<InventoryResponse['stock'][0] | null>(null);
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => { load(); }, [fromDate, toDate, catFilter, stockFilter]);
 
   async function load() {
     setLoading(true);
